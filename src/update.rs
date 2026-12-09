@@ -897,4 +897,15 @@ mod tests {
             .contains("injected replacement failure")
         );
     }
+
+    #[test]
+    fn reports_a_temporary_file_that_cannot_be_persisted() {
+        let directory = tempdir().unwrap();
+        let temporary = NamedTempFile::new_in(directory.path()).unwrap();
+
+        assert!(
+            TemporaryReplacementFile::persist(temporary, &directory.path().join("missing/target"))
+                .is_err()
+        );
+    }
 }
