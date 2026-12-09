@@ -73,7 +73,6 @@ name = "bake-license-project"
 version = "0.0.0"
 dependencies = [
  "bake",
- "bake-cargo",
  "base-project",
 ]
 
