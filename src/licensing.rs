@@ -104,18 +104,16 @@ impl Licensing {
             };
             let identifiers = packages::identifiers(expression)
                 .map_err(|error| format!("{}: {error}", package.manifest))?;
-            // An identifier it would ignore that is a known one in another case, or with `+`, `-or-later`'s old form, is a mistake rather than another license.
+            // SPDX matches identifiers in any case, but bake-license compares them exactly, so a known one in another case would be ignored as another license.
             if let Some((identifier, known)) = identifiers.iter().find_map(|identifier| {
                 let known = licenses::LICENSES.iter().find(|license| {
                     license.identifier != *identifier
-                        && license
-                            .identifier
-                            .eq_ignore_ascii_case(identifier.trim_end_matches('+'))
+                        && license.identifier.eq_ignore_ascii_case(identifier)
                 })?;
                 Some((identifier, known.identifier))
             }) {
                 return Err(format!(
-                    "{}: `license` names {identifier:?}, which is not an SPDX identifier; write `{known}`",
+                    "{}: `license` names {identifier:?}; write it as `{known}`, its canonical form, which bake-license compares exactly",
                     package.manifest
                 ));
             }
@@ -197,7 +195,7 @@ impl Document {
         }
     }
 
-    /// The file's contents: the license's heading, the copyright lines of the files it covers, its full text, and the list of the files, relative to its directory, then whatever follows the marker in the `existing` file.
+    /// The file's contents: the license's heading, the copyright lines of the Git authors of the files it covers and of its origin's contributions that name them, its full text, and the list of the files, relative to its directory, then whatever follows the marker in the `existing` file.
     ///
     /// The heading is the license's title, as GitHub's license detection, licensee, needs it to be. The generated part is written as `base_markdown::normalize_markdown` writes it.
     pub(crate) fn render(
@@ -611,12 +609,8 @@ mod tests {
             check(&[package("", Some("MIT OR Apache-2.0"))]).unwrap_err(),
             "Cargo.toml: bake-license gives each file one license, so it checks only licenses joined by `AND`, but `license` is \"MIT OR Apache-2.0\""
         );
-        // A known license in another case, or with `+`, is a mistake, not another license to ignore.
-        for (identifier, known) in [
-            ("mit", "MIT"),
-            ("Apache-2.0+", "Apache-2.0"),
-            ("APACHE-2.0", "Apache-2.0"),
-        ] {
+        // A known license in another case is refused, not ignored as another license.
+        for (identifier, known) in [("mit", "MIT"), ("APACHE-2.0", "Apache-2.0")] {
             assert_eq!(
                 check(&[package(
                     "",
@@ -624,7 +618,7 @@ mod tests {
                 )])
                 .unwrap_err(),
                 format!(
-                    "Cargo.toml: `license` names {identifier:?}, which is not an SPDX identifier; write `{known}`"
+                    "Cargo.toml: `license` names {identifier:?}; write it as `{known}`, its canonical form, which bake-license compares exactly"
                 )
             );
         }

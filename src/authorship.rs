@@ -50,17 +50,14 @@ impl Copyright {
 
 /// The copyright of the repository's MIT work: its Git history, apart from commits that only change the `excluded` files, and every recorded contribution without an origin.
 ///
-/// `excluded` are the files that come from another origin, by their current names; their earlier names, which `git log --follow` finds, are excluded too, so that a commit that changed one before it was renamed, or renamed it, does not count either. They are under another license, whose authors are not holders of the MIT License's copyright for them; the origin's contributions are listed in its own license file. A contribution without an origin is MIT work, even in such a file, such as MIT code ported into it from a third project, so it is listed here, with the MIT License's permission notice, which its license requires copies to keep.
+/// `excluded` are the files that come from another origin, by their current names. A commit is left out when it changed only such files, by the names they had then, which `git log --follow` finds through their renames, back to the commit that added each, or copied it from another file: a commit that changed one before it was renamed, or renamed it, does not count, while one that changed the file it was copied from, or an earlier file of the same name, still does. They are under another license, whose authors are not holders of the MIT License's copyright for them; the origin's contributions are listed in its own license file. A contribution without an origin is MIT work, even in such a file, such as MIT code ported into it from a third project, so it is listed here, with the MIT License's permission notice, which its license requires copies to keep.
 pub(crate) fn repository(
     root: &Path,
     contributors: &Contributors,
     excluded: &BTreeSet<String>,
 ) -> Result<Vec<Copyright>> {
-    let mut names = excluded.clone();
-    for path in excluded {
-        names.extend(names_with_git(root, path, "git")?);
-    }
-    let mut years = collect_with_git(root, None, &names, "git")?;
+    let skipped = origin_only_revisions(root, excluded, "git")?;
+    let mut years = collect_with_git(root, None, &skipped, "git")?;
     for contribution in contributors.repository() {
         if contribution.origin().is_none() {
             years.add(contribution.author(), contribution.year());
@@ -79,13 +76,9 @@ pub(crate) fn merge<'a>(copyrights: impl IntoIterator<Item = &'a Copyright>) -> 
     years.into_copyrights()
 }
 
-/// A file's copyright: its Git history, following renames, and the recorded contributions naming it.
-pub(crate) fn file(
-    root: &Path,
-    path: &Path,
-    contributors: &Contributors,
-) -> Result<Vec<Copyright>> {
-    collect(root, Some(path), contributors.file(path))
+/// A file's Git history, following renames; its header adds the recorded contributions naming it.
+pub(crate) fn history(root: &Path, path: &Path) -> Result<Vec<Copyright>> {
+    Ok(collect_with_git(root, Some(path), &HashSet::new(), "git")?.into_copyrights())
 }
 
 /// Whether `root` is a shallow clone, whose history, and so its authorship, is incomplete.
@@ -160,25 +153,14 @@ fn parse_rust_paths(output: &[u8]) -> Result<Vec<String>> {
     Ok(rust_paths)
 }
 
-fn collect<'a>(
-    root: &Path,
-    path: Option<&Path>,
-    contributions: impl IntoIterator<Item = &'a Contribution>,
-) -> Result<Vec<Copyright>> {
-    let mut years = collect_with_git(root, path, &BTreeSet::new(), "git")?;
-    for contribution in contributions {
-        years.add(contribution.author(), contribution.year());
-    }
-    Ok(years.into_copyrights())
-}
-
 fn collect_with_git(
     root: &Path,
     path: Option<&Path>,
-    excluded: &BTreeSet<String>,
+    skipped: &HashSet<String>,
     executable: &str,
 ) -> Result<Years> {
-    let ignored = ignored_revisions(root)?;
+    let mut ignored = ignored_revisions(root)?;
+    ignored.extend(skipped.iter().cloned());
     let mut command = git_command(root, executable);
     command.args(["log", "--format=%H%x00%aN%x00%aI"]);
     if path.is_some() {
@@ -187,12 +169,6 @@ fn collect_with_git(
     command
         .arg("--")
         .arg(path.unwrap_or_else(|| Path::new(".")));
-    // `literal`, so that a path holding `*`, `?` or `[` excludes only itself.
-    command.args(
-        excluded
-            .iter()
-            .map(|path| format!(":(exclude,literal){path}")),
-    );
 
     let output = command.output()?;
     ensure_success(&output.status, &output.stderr, "git log")?;
@@ -259,20 +235,130 @@ fn parse_git_log(output: &[u8], ignored: &HashSet<String>) -> Years {
     years
 }
 
-/// Every name a tracked file has had, as `git log --follow` follows its renames.
-fn names_with_git(root: &Path, path: &str, executable: &str) -> Result<BTreeSet<String>> {
-    let output = git_command(root, executable)
-        .args(["log", "--follow", "--name-only", "-z", "--format=", "--"])
-        .arg(format!(":(literal){path}"))
-        .output()?;
-    ensure_success(&output.status, &output.stderr, "git log")?;
-    Ok(paths(&output.stdout)
-        .map(|name| {
-            String::from_utf8_lossy(name)
-                .trim_start_matches('\n')
-                .to_owned()
+/// A change that `--name-status -z` lists: its status letter, its path, and, for a rename or copy, the path it came from.
+#[derive(Debug, Eq, PartialEq)]
+struct Change {
+    status: u8,
+    path: Vec<u8>,
+    from: Option<Vec<u8>>,
+}
+
+/// The commits of `git log --name-status -z --format=%x01%H` output, each with its changes, in order. Paths are kept as bytes, so a name that is not UTF-8 matches only itself.
+fn commits_with_changes(output: &[u8]) -> Vec<(String, Vec<Change>)> {
+    output
+        .split(|byte| *byte == 1)
+        .filter(|record| !record.is_empty())
+        .map(|record| {
+            let mut fields = record
+                .split(|byte| *byte == 0)
+                .map(|field| field.strip_prefix(b"\n").unwrap_or(field))
+                .filter(|field| !field.is_empty());
+            let revision = String::from_utf8_lossy(fields.next().unwrap_or_default()).into_owned();
+            let mut changes = Vec::new();
+            while let Some(status) = fields.next() {
+                let from = matches!(status[0], b'R' | b'C')
+                    .then(|| fields.next().map(<[u8]>::to_vec))
+                    .flatten();
+                let Some(path) = fields.next() else {
+                    break;
+                };
+                changes.push(Change {
+                    status: status[0],
+                    path: path.to_vec(),
+                    from,
+                });
+            }
+            (revision, changes)
         })
-        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// The commits that changed only the `excluded` files, by the names they had then, which `license.md` leaves out.
+fn origin_only_revisions(
+    root: &Path,
+    excluded: &BTreeSet<String>,
+    executable: &str,
+) -> Result<HashSet<String>> {
+    let lineage = origin_lineage(root, excluded, executable)?;
+    lineage_only_revisions(root, &lineage, executable)
+}
+
+/// Each commit in the history of some origin files, with the paths it could change that are theirs: the name each had then, and whether only its deletion is theirs, as for the old name of a rename.
+type Lineage = BTreeMap<String, Vec<(Vec<u8>, bool)>>;
+
+/// The paths each commit changed in the history of the `excluded` files, by the names they had in it, as `git log --follow` follows them: for a rename, the new name, and the old one as a deletion.
+///
+/// A file's history ends at the commit that added it, or copied it from another file, whose earlier history is that file's, as is that of an earlier file of the same name, which `--follow` would go on to.
+fn origin_lineage(root: &Path, excluded: &BTreeSet<String>, executable: &str) -> Result<Lineage> {
+    let mut lineage = Lineage::new();
+    for path in excluded {
+        let output = git_command(root, executable)
+            .args([
+                "log",
+                "--follow",
+                "--name-status",
+                "-z",
+                "--format=%x01%H",
+                "--",
+            ])
+            .arg(format!(":(literal){path}"))
+            .output()?;
+        ensure_success(&output.status, &output.stderr, "git log")?;
+        for (revision, changes) in commits_with_changes(&output.stdout) {
+            let names = lineage.entry(revision).or_default();
+            let mut created = false;
+            for change in changes {
+                if change.status == b'R' {
+                    names.extend(change.from.map(|from| (from, true)));
+                }
+                created |= matches!(change.status, b'A' | b'C');
+                names.push((change.path, false));
+            }
+            if created {
+                break;
+            }
+        }
+    }
+    Ok(lineage)
+}
+
+/// The commits of the `lineage` that changed nothing else: each of their paths is one of its names then, a deletion where it must be one. A commit that lists no changes, such as a merge, is kept.
+fn lineage_only_revisions(
+    root: &Path,
+    lineage: &Lineage,
+    executable: &str,
+) -> Result<HashSet<String>> {
+    let revisions: Vec<&String> = lineage.keys().collect();
+    let mut commits = Vec::new();
+    // In chunks, to keep each command line well within Windows' limit.
+    for chunk in revisions.chunks(500) {
+        let output = git_command(root, executable)
+            .args([
+                "log",
+                "--no-walk=unsorted",
+                "--no-renames",
+                "--name-status",
+                "-z",
+                "--format=%x01%H",
+            ])
+            .args(chunk)
+            .arg("--")
+            .output()?;
+        ensure_success(&output.status, &output.stderr, "git log")?;
+        commits.extend(commits_with_changes(&output.stdout));
+    }
+    Ok(commits
+        .into_iter()
+        .filter(|(revision, changes)| {
+            let names = &lineage[revision];
+            !changes.is_empty()
+                && changes.iter().all(|change| {
+                    names.iter().any(|(name, deletion)| {
+                        *name == change.path && (!deletion || change.status == b'D')
+                    })
+                })
+        })
+        .map(|(revision, _)| revision)
         .collect())
 }
 
@@ -294,7 +380,7 @@ fn ignored_revisions(root: &Path) -> Result<HashSet<String>> {
         .collect())
 }
 
-/// A Git command in `root`, reading pathspecs as Git does by default, whatever the environment asks: the exclusions of origin files, and `*.rs`, depend on it.
+/// A Git command in `root`, reading pathspecs as Git does by default, whatever the environment asks: the literal paths of origin files, and `*.rs`, depend on it.
 fn git_command(root: &Path, executable: &str) -> Command {
     let mut command = Command::new(executable);
     command.current_dir(root);
@@ -418,12 +504,7 @@ mod tests {
             "2024-03-04T05:06:07+00:00",
         );
 
-        let copyrights = file(
-            repository.root(),
-            Path::new("src/new.rs"),
-            &Contributors::default(),
-        )
-        .unwrap();
+        let copyrights = history(repository.root(), Path::new("src/new.rs")).unwrap();
         assert_eq!(
             copyrights
                 .iter()
@@ -507,18 +588,17 @@ mod tests {
         assert!(rust_files(directory.path()).is_err());
         assert!(rust_files_with_git(directory.path(), "missing-git-for-test").is_err());
         assert!(tracked_files(directory.path()).is_err());
-        assert!(
-            file(
-                directory.path(),
-                Path::new("src/lib.rs"),
-                &Contributors::default()
-            )
-            .is_err()
-        );
+        assert!(history(directory.path(), Path::new("src/lib.rs")).is_err());
         assert!(tracked_files_with_git(directory.path(), "missing-git-for-test").is_err());
-        assert!(names_with_git(directory.path(), "src/lib.rs", "missing-git-for-test").is_err());
-        // Outside a repository, `git log` fails, and so does finding an excluded file's earlier names.
-        assert!(names_with_git(directory.path(), "src/lib.rs", "git").is_err());
+        // Outside a repository, `git log` fails, and so does following an excluded file's history.
+        let excluded = BTreeSet::from(["src/lib.rs".to_owned()]);
+        assert!(origin_lineage(directory.path(), &excluded, "git").is_err());
+        assert!(origin_lineage(directory.path(), &excluded, "missing-git-for-test").is_err());
+        let lineage = Lineage::from([("0".repeat(40), Vec::new())]);
+        assert!(lineage_only_revisions(directory.path(), &lineage, "git").is_err());
+        assert!(
+            lineage_only_revisions(directory.path(), &lineage, "missing-git-for-test").is_err()
+        );
         assert!(
             repository(
                 directory.path(),
@@ -531,7 +611,7 @@ mod tests {
             collect_with_git(
                 directory.path(),
                 None,
-                &BTreeSet::new(),
+                &HashSet::new(),
                 "missing-git-for-test"
             )
             .is_err()
@@ -578,6 +658,11 @@ mod tests {
 
     #[test]
     fn merges_recorded_contributions_with_a_files_history() {
+        let file = |root: &Path, path: &Path, contributors: &Contributors| {
+            let mut copyrights = history(root, path).unwrap();
+            copyrights.extend(contributors.file(path).map(Copyright::of));
+            merge(&copyrights)
+        };
         let repository = GitRepository::new();
         repository.write("src/heap.rs", "pub fn heap() {}\n");
         commit(
@@ -612,14 +697,22 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            statements(file(repository.root(), Path::new("src/heap.rs"), &contributors).unwrap()),
+            statements(file(
+                repository.root(),
+                Path::new("src/heap.rs"),
+                &contributors
+            )),
             [
                 "Copyright, 2021, by Wander.",
                 "Copyright, 2021-2026, by Samuel."
             ]
         );
         assert_eq!(
-            statements(file(repository.root(), Path::new("src/other.rs"), &contributors).unwrap()),
+            statements(file(
+                repository.root(),
+                Path::new("src/other.rs"),
+                &contributors
+            )),
             ["Copyright, 2026, by Carol."]
         );
         assert_eq!(
@@ -733,6 +826,10 @@ mod tests {
         );
     }
 
+    fn statements_of(copyrights: Vec<Copyright>) -> Vec<String> {
+        copyrights.iter().map(Copyright::statement).collect()
+    }
+
     #[test]
     fn leaves_out_commits_on_an_excluded_files_earlier_names() {
         let repository = GitRepository::new();
@@ -757,7 +854,7 @@ mod tests {
             "porter@example.com",
             "2022-01-02T03:04:05+00:00",
         );
-        // A glob would match this file, so earlier names are found literally too.
+        // A glob would match this file, so the history is followed literally.
         repository.write("src/old1.rs", "pub fn other() {}\n");
         commit(
             &repository,
@@ -765,20 +862,112 @@ mod tests {
             "other@example.com",
             "2023-01-02T03:04:05+00:00",
         );
-
-        assert_eq!(
-            names_with_git(repository.root(), "src/ported.rs", "git").unwrap(),
-            BTreeSet::from(["src/old[1].rs".to_owned(), "src/ported.rs".to_owned()])
+        // The earlier name, reused by a new MIT file, is that file's from then on.
+        repository.write("src/old[1].rs", "pub fn reused() {}\n");
+        commit(
+            &repository,
+            "Reuser",
+            "reuser@example.com",
+            "2024-01-02T03:04:05+00:00",
         );
+
         let excluded = BTreeSet::from(["src/ported.rs".to_owned()]);
         assert_eq!(
-            super::repository(repository.root(), &Contributors::default(), &excluded)
-                .unwrap()
-                .iter()
-                .map(Copyright::statement)
-                .collect::<Vec<_>>(),
-            ["Copyright, 2021, by Mit.", "Copyright, 2023, by Other."]
+            statements_of(
+                super::repository(repository.root(), &Contributors::default(), &excluded).unwrap()
+            ),
+            [
+                "Copyright, 2021, by Mit.",
+                "Copyright, 2023, by Other.",
+                "Copyright, 2024, by Reuser."
+            ]
         );
+    }
+
+    #[test]
+    fn counts_commits_on_the_file_an_excluded_file_was_copied_from_or_replaced() {
+        let repository = GitRepository::new();
+        let text: String = (1..=40).map(|line| format!("// line {line}\n")).collect();
+        repository.write("src/mit.rs", &text);
+        repository.write("src/ported.rs", "pub fn first() {}\n");
+        commit(
+            &repository,
+            "MitAuthor",
+            "mit@example.com",
+            "2019-01-02T03:04:05+00:00",
+        );
+        // An earlier file of the same name, removed, then a copy of the MIT file in its place.
+        assert_success(&repository.git(&["rm", "--quiet", "src/ported.rs"]));
+        commit(
+            &repository,
+            "Remover",
+            "remover@example.com",
+            "2020-01-02T03:04:05+00:00",
+        );
+        repository.write("src/ported.rs", format!("{text}// ported\n"));
+        commit(
+            &repository,
+            "Porter",
+            "porter@example.com",
+            "2024-01-02T03:04:05+00:00",
+        );
+        repository.write("src/ported.rs", format!("{text}// ported again\n"));
+        commit(
+            &repository,
+            "Porter",
+            "porter@example.com",
+            "2025-01-02T03:04:05+00:00",
+        );
+
+        let excluded = BTreeSet::from(["src/ported.rs".to_owned()]);
+        let lineage = origin_lineage(repository.root(), &excluded, "git").unwrap();
+        assert_eq!(lineage.len(), 2, "{lineage:?}");
+        assert_eq!(
+            statements_of(
+                super::repository(repository.root(), &Contributors::default(), &excluded).unwrap()
+            ),
+            [
+                "Copyright, 2019, by MitAuthor.",
+                "Copyright, 2020, by Remover."
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_commits_and_their_changes() {
+        assert_eq!(
+            commits_with_changes(
+                b"\x01abc\0\nR100\0a.rs\0b.rs\0M\0c\xff.rs\0\x01def\0\nA\0d.rs\0\x01ghi\0\nM\0"
+            ),
+            [
+                (
+                    "abc".to_owned(),
+                    vec![
+                        Change {
+                            status: b'R',
+                            path: b"b.rs".to_vec(),
+                            from: Some(b"a.rs".to_vec())
+                        },
+                        Change {
+                            status: b'M',
+                            path: b"c\xff.rs".to_vec(),
+                            from: None
+                        },
+                    ]
+                ),
+                (
+                    "def".to_owned(),
+                    vec![Change {
+                        status: b'A',
+                        path: b"d.rs".to_vec(),
+                        from: None
+                    }]
+                ),
+                // A change cut short is left out.
+                ("ghi".to_owned(), Vec::new()),
+            ]
+        );
+        assert!(commits_with_changes(b"").is_empty());
     }
 
     #[test]

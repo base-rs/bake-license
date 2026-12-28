@@ -12,7 +12,7 @@ use base_markdown::{
     Document, ParseOptions, normalize_markdown,
     stream::{EventKind, Tag},
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -67,13 +67,8 @@ trait UpdateOperations {
         authorship::tracked_files(root)
     }
 
-    fn file(
-        &mut self,
-        root: &Path,
-        path: &Path,
-        contributors: &Contributors,
-    ) -> Result<Vec<Copyright>> {
-        authorship::file(root, path, contributors)
+    fn history(&mut self, root: &Path, path: &Path) -> Result<Vec<Copyright>> {
+        authorship::history(root, path)
     }
 
     fn read_file(&mut self, path: &Path) -> Result<String> {
@@ -115,10 +110,11 @@ fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<Up
     let licensing = Licensing::new(&contributors);
     let tracked = operations.tracked_files(root)?;
     // bake-license leaves out the files under `vendor`, `target` and `.git`, so it could neither write their headers nor check their packages.
+    let project_files: HashSet<&str> = tracked.iter().map(String::as_str).collect();
     if let Some(path) = licensing
         .origin_files()
         .into_iter()
-        .find(|path| !tracked.contains(path))
+        .find(|path| !project_files.contains(path.as_str()))
     {
         return Err(Error::new(format!(
             ".contributors.toml: {path:?} comes from an origin, but bake-license leaves out files under `vendor`, `target` and `.git`; record only the project's own files"
@@ -260,7 +256,7 @@ impl FileCopyrights<'_> {
         if let Some(copyrights) = self.found.get(path) {
             return Ok(copyrights.clone());
         }
-        let copyrights = operations.file(self.root, Path::new(path), &Contributors::default())?;
+        let copyrights = operations.history(self.root, Path::new(path))?;
         self.found.insert(path.to_owned(), copyrights.clone());
         Ok(copyrights)
     }
@@ -472,12 +468,7 @@ mod tests {
             }
         }
 
-        fn file(
-            &mut self,
-            _root: &Path,
-            _path: &Path,
-            _contributors: &Contributors,
-        ) -> Result<Vec<Copyright>> {
+        fn history(&mut self, _root: &Path, _path: &Path) -> Result<Vec<Copyright>> {
             self.error("file")?;
             Ok(vec![Copyright::new(2024, 2024, "Alice")])
         }
@@ -1455,12 +1446,7 @@ mod tests {
         struct FailingFile;
 
         impl UpdateOperations for FailingFile {
-            fn file(
-                &mut self,
-                _root: &Path,
-                _path: &Path,
-                _contributors: &Contributors,
-            ) -> Result<Vec<Copyright>> {
+            fn history(&mut self, _root: &Path, _path: &Path) -> Result<Vec<Copyright>> {
                 Err(Error::new("injected file failure"))
             }
         }

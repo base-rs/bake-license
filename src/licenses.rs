@@ -43,7 +43,7 @@ pub(crate) const APACHE_2_0: License = License {
 /// Every license bake-license can write, in the order of their identifiers.
 pub(crate) const LICENSES: [&License; 2] = [&APACHE_2_0, &MIT];
 
-/// The license with this SPDX identifier, compared exactly, as SPDX identifiers are case-sensitive in Cargo's `license` field.
+/// The license with this SPDX identifier, compared exactly, in its canonical form; SPDX matches identifiers in any case, so the package check refuses a known one written in another.
 pub(crate) fn find(identifier: &str) -> Option<&'static License> {
     LICENSES
         .into_iter()

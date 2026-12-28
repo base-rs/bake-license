@@ -122,13 +122,13 @@ fn workspace_license(
 
 /// The license identifiers of an SPDX expression that joins them with `AND`, in order, or why it can't be read so.
 ///
-/// bake-license gives each file one license, so it checks a package that releases every one of them: an expression with `OR`, `WITH` or parentheses, or Cargo's older `/` for `OR`, offers a choice it cannot check. SPDX operators are case-sensitive, but crates.io reads them in any case, and so does this.
+/// bake-license gives each file one license, so it checks a package that releases every one of them: an expression with `OR`, `WITH` or parentheses, Cargo's older `/` for `OR`, or `+`, "or any later version", offers a choice it cannot check. SPDX operators are case-sensitive, but crates.io reads them in any case, and so does this.
 pub(crate) fn identifiers(expression: &str) -> Result<Vec<&str>, String> {
     let tokens: Vec<&str> = expression.split_whitespace().collect();
     if tokens.iter().any(|token| {
         token.eq_ignore_ascii_case("OR")
             || token.eq_ignore_ascii_case("WITH")
-            || token.contains(['(', ')', '/'])
+            || token.contains(['(', ')', '/', '+'])
     }) {
         return Err(format!(
             "bake-license gives each file one license, so it checks only licenses joined by `AND`, but `license` is {expression:?}"
@@ -296,6 +296,7 @@ mod tests {
             "MIT/Apache-2.0",
             "(MIT AND Apache-2.0)",
             "Apache-2.0 WITH LLVM-exception",
+            "MIT AND Apache-2.0+",
         ] {
             let error = identifiers(expression).unwrap_err();
             assert!(
