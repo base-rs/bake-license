@@ -4,8 +4,13 @@
 //! License and copyright maintenance tasks for Bake.
 //!
 //! Copyright lines are derived from the repository's Git history, honouring `.mailmap` and `.git-blame-ignore-revs`, together with contributions recorded outside it in `.contributors.toml`.
+//!
+//! Every file is released under the MIT License, except those `.contributors.toml` attributes to an origin under another license, which `license-<origin>.md` lists with that license's text.
 mod authorship;
 mod contributors;
+mod licenses;
+mod licensing;
+mod packages;
 mod source;
 mod update;
 mod update_summary;
@@ -18,7 +23,7 @@ pub use update_summary::UpdateSummary;
 /// Compatibility name for [`UpdateSummary`].
 pub use update_summary::UpdateSummary as Update;
 
-/// Refresh `license.md`, the README License section, and Rust source headers, from Git history and `.contributors.toml`.
+/// Refresh `license.md`, each origin's `license-<origin>.md`, the README License section, and Rust source headers, from Git history and `.contributors.toml`.
 #[bake::task(name = "license:update")]
 pub fn refresh(context: &mut bake::Context) -> bake::Result<String> {
     let summary = update(context.root())?;
@@ -28,7 +33,7 @@ pub fn refresh(context: &mut bake::Context) -> bake::Result<String> {
     ))
 }
 
-/// Fail, naming each file, when `license:update` would change `license.md`, the README License section, or a Rust source header.
+/// Fail, naming each file, when `license:update` would change `license.md`, an origin's license file, the README License section, or a Rust source header, and when a package's `license` does not match its files' licenses.
 ///
 /// The release hook runs `license:update`, so this check finds a missing or stale header in the pull request that introduces it rather than in the release, where a new header line would move the line numbers in compile-fail snapshots such as trybuild `.stderr` files.
 #[bake::task(name = "license:check")]

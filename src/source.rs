@@ -2,14 +2,15 @@
 // Copyright, 2026, by Samuel Williams.
 
 use crate::authorship::Copyright;
+use crate::licenses::License;
 use ra_ap_rustc_lexer::{Cursor, FrontmatterAllowed, LiteralKind, TokenKind};
 use std::iter::Peekable;
 use std::ops::Range;
 
-/// Write the license header at the top of the source, after any byte order mark, shebang and frontmatter and before inner attributes and documentation, replacing the license metadata in its leading comments.
+/// Write the license header, naming `license`, at the top of the source, after any byte order mark, shebang and frontmatter and before inner attributes and documentation, replacing the license metadata in its leading comments.
 ///
 /// rustfmt removes the blank lines around a comment that sits between inner attributes, including `//!` documentation, so a header placed after a leading `#![...]` attribute is not stable under formatting when more follow. Placing it first is, and the source after it is kept as it was, apart from the removed metadata, the blank lines that separated it, and the blank lines at its end, which rustfmt removes.
-pub(crate) fn update_source(contents: &str, copyrights: &[Copyright]) -> String {
+pub(crate) fn update_source(contents: &str, license: &License, copyrights: &[Copyright]) -> String {
     let (byte_order_mark, contents) = split_byte_order_mark(contents);
     let lines: Vec<&str> = contents.split_inclusive('\n').collect();
     let newline = line_ending(contents);
@@ -71,7 +72,7 @@ pub(crate) fn update_source(contents: &str, copyrights: &[Copyright]) -> String 
         output.push_str(newline);
     }
 
-    output.push_str("// Released under the MIT License.");
+    output.push_str(&license.header());
     output.push_str(newline);
     for copyright in copyrights {
         output.push_str(&copyright.source_comment());
@@ -398,6 +399,7 @@ fn line_ending(contents: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::licenses::{APACHE_2_0, MIT};
 
     fn copyright() -> Copyright {
         Copyright::new(2020, 2024, "Alice")
@@ -437,10 +439,10 @@ mod tests {
 
     /// Update twice, asserting the result and that a second update leaves it unchanged.
     fn assert_updates_to(contents: &str, expected: &str) {
-        let updated = update_source(contents, &[copyright()]);
+        let updated = update_source(contents, &MIT, &[copyright()]);
         assert_eq!(updated, expected, "updating {contents:?}");
         assert_eq!(
-            update_source(&updated, &[copyright()]),
+            update_source(&updated, &MIT, &[copyright()]),
             updated,
             "updating {contents:?} again"
         );
@@ -498,13 +500,13 @@ mod tests {
             "fn main() {}\r\n",
         );
 
-        let updated = update_source(contents, &[copyright()]);
+        let updated = update_source(contents, &MIT, &[copyright()]);
 
         assert_eq!(
             updated,
             "// Released under the MIT License.\r\n// Copyright, 2020-2024, by Alice.\r\n\r\n#![allow(dead_code)]\r\n\r\n// old comment\r\n\r\nfn main() {}\r\n"
         );
-        assert_eq!(update_source(&updated, &[copyright()]), updated);
+        assert_eq!(update_source(&updated, &MIT, &[copyright()]), updated);
     }
 
     #[test]
@@ -587,7 +589,7 @@ mod tests {
             "#![allow(dead_code)]",
             "",
         ] {
-            let updated = update_source(contents, &[copyright()]);
+            let updated = update_source(contents, &MIT, &[copyright()]);
             // rustfmt's `--check` succeeds for standard input even when it prints a difference, so compare the formatted source instead.
             let mut rustfmt = std::process::Command::new("rustfmt")
                 .args(["--edition", "2024", "--emit", "stdout"])
@@ -610,7 +612,7 @@ mod tests {
     #[test]
     fn handles_a_source_file_without_a_prefix_or_existing_comments() {
         assert_eq!(
-            update_source("pub fn example() {}\n", &[]),
+            update_source("pub fn example() {}\n", &MIT, &[]),
             "// Released under the MIT License.\n\npub fn example() {}\n"
         );
         assert_eq!(line_ending("single line"), "\n");
@@ -642,18 +644,18 @@ mod tests {
     #[test]
     fn keeps_the_blank_line_after_module_documentation() {
         let contents = "// Released under the MIT License.\n// Copyright, 2024, by Alice.\n\n//! Module documentation.\n\nuse std::io;\n";
-        let updated = update_source(contents, &[copyright()]);
+        let updated = update_source(contents, &MIT, &[copyright()]);
         assert_eq!(
             updated,
             "// Released under the MIT License.\n// Copyright, 2020-2024, by Alice.\n\n//! Module documentation.\n\nuse std::io;\n"
         );
         assert_eq!(
-            update_source(&updated, &[copyright()]),
+            update_source(&updated, &MIT, &[copyright()]),
             updated,
             "updates are idempotent"
         );
         assert_eq!(
-            update_source("//! Docs.\nuse std::io;\n", &[copyright()]),
+            update_source("//! Docs.\nuse std::io;\n", &MIT, &[copyright()]),
             "// Released under the MIT License.\n// Copyright, 2020-2024, by Alice.\n\n//! Docs.\nuse std::io;\n",
             "no blank line is added where there was none"
         );
@@ -1003,5 +1005,22 @@ mod tests {
         assert!(!is_shebang_by_documentation("#![allow(dead_code)]\n"));
         assert!(!is_shebang_by_documentation("#!\n/// A comment.\n"));
         assert!(!is_shebang_by_documentation("fn main() {}\n"));
+    }
+
+    #[test]
+    fn names_the_files_license_in_its_header_and_replaces_another() {
+        let contents = "// Released under the MIT License.\n// Copyright, 2019, by Old.\n\n// Ported from Upstream, and modified.\n\n//! Docs.\nuse std::io;\n";
+        let updated = update_source(contents, &APACHE_2_0, &[copyright()]);
+        assert_eq!(
+            updated,
+            "// Released under the Apache License 2.0.\n// Copyright, 2020-2024, by Alice.\n\n// Ported from Upstream, and modified.\n\n//! Docs.\nuse std::io;\n"
+        );
+        assert_eq!(
+            update_source(&updated, &APACHE_2_0, &[copyright()]),
+            updated
+        );
+        assert!(update_source(&updated, &MIT, &[copyright()]).starts_with(
+            "// Released under the MIT License.\n// Copyright, 2020-2024, by Alice.\n\n// Ported"
+        ));
     }
 }

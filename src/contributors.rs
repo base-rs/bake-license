@@ -3,8 +3,9 @@
 
 //! Contributions recorded outside the repository's Git history, from `.contributors.toml`.
 
+use crate::licenses::{self, License};
 use bake::{Error, Result};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Component, Path};
 use std::process::{Command, Stdio};
@@ -12,12 +13,20 @@ use toml_edit::{DocumentMut, Item, Table, Value};
 
 const FILE_NAME: &str = ".contributors.toml";
 
-/// One contribution: an author's work in a year, on one path or, without a path, on the repository as a whole.
+/// One contribution: an author's work in a year, on the files it names or, naming none, on the repository as a whole.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Contribution {
-    path: Option<String>,
+    paths: Vec<String>,
     author: String,
     year: u16,
+    origin: Option<Origin>,
+}
+
+/// Where the files a contribution names come from, and the license they are released under there and here, instead of the MIT License.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Origin {
+    pub(crate) name: String,
+    pub(crate) license: &'static License,
 }
 
 impl Contribution {
@@ -29,10 +38,20 @@ impl Contribution {
         self.year
     }
 
+    /// The files the contribution names, relative to the repository root, as `git ls-files` writes them; empty for a contribution to the repository as a whole.
+    pub(crate) fn paths(&self) -> impl Iterator<Item = String> + '_ {
+        self.paths.iter().map(|path| clean(path))
+    }
+
+    pub(crate) fn origin(&self) -> Option<&Origin> {
+        self.origin.as_ref()
+    }
+
     fn applies_to(&self, path: &Path) -> bool {
-        self.path
-            .as_deref()
-            .is_some_and(|own| normalized(Path::new(own)) == normalized(path))
+        let path = normalized(path);
+        self.paths
+            .iter()
+            .any(|own| normalized(Path::new(own)) == path)
     }
 }
 
@@ -65,15 +84,16 @@ impl Contributors {
                 .zip(names)
                 .filter(|(_, author)| !author.ends_with("[bot]"))
                 .map(|(entry, author)| Contribution {
-                    path: entry.path,
+                    paths: entry.paths,
                     author,
                     year: entry.year,
+                    origin: entry.origin,
                 })
                 .collect(),
         ))
     }
 
-    /// Every contribution, which counts toward the repository's own copyright.
+    /// Every contribution.
     pub(crate) fn repository(&self) -> impl Iterator<Item = &Contribution> {
         self.0.iter()
     }
@@ -88,10 +108,11 @@ impl Contributors {
 
 #[derive(Debug, Eq, PartialEq)]
 struct Entry {
-    path: Option<String>,
+    paths: Vec<String>,
     name: String,
     email: Option<String>,
     year: u16,
+    origin: Option<Origin>,
 }
 
 fn parse(contents: &str) -> std::result::Result<Vec<Entry>, String> {
@@ -127,24 +148,64 @@ fn parse(contents: &str) -> std::result::Result<Vec<Entry>, String> {
             );
         }
     };
-    contributions
+    let entries = contributions
         .iter()
         .enumerate()
         .map(|(index, table)| {
             entry(table).map_err(|error| format!("contribution {}: {error}", index + 1))
         })
-        .collect()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    check_origins(&entries)?;
+    Ok(entries)
+}
+
+/// Every contribution from one origin must give it the same license, and a file can come from one origin only, so that each file has exactly one license.
+fn check_origins(entries: &[Entry]) -> std::result::Result<(), String> {
+    let mut licenses: HashMap<&str, (usize, &License)> = HashMap::new();
+    let mut files: HashMap<String, (usize, &str)> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(origin) = &entry.origin else {
+            continue;
+        };
+        let (first, license) = *licenses
+            .entry(&origin.name)
+            .or_insert((index, origin.license));
+        if license != origin.license {
+            return Err(format!(
+                "contribution {}: origin `{}` has license `{}`, but contribution {} gives it `{}`",
+                index + 1,
+                origin.name,
+                origin.license.identifier,
+                first + 1,
+                license.identifier,
+            ));
+        }
+        for path in &entry.paths {
+            let (first, name) = *files.entry(clean(path)).or_insert((index, &origin.name));
+            if name != origin.name {
+                return Err(format!(
+                    "contribution {}: {path:?} comes from origin `{}`, but contribution {} says it comes from `{name}`; a file has one license, so it can come from only one origin",
+                    index + 1,
+                    origin.name,
+                    first + 1,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn entry(table: &Table) -> std::result::Result<Entry, String> {
-    if let Some(key) = table
-        .iter()
-        .map(|(key, _)| key)
-        .find(|key| !matches!(*key, "path" | "time" | "author"))
-    {
+    if let Some(key) = table.iter().map(|(key, _)| key).find(|key| {
+        !matches!(
+            *key,
+            "path" | "paths" | "time" | "author" | "origin" | "license"
+        )
+    }) {
         return Err(format!("unknown key `{key}`"));
     }
-    let path = optional_string(table.get("path"), "path")?;
+    let paths = paths(table)?;
+    let origin = origin(table, &paths)?;
     let year = match table.get("time").and_then(Item::as_value) {
         Some(Value::Datetime(time)) => time
             .value()
@@ -191,11 +252,98 @@ fn entry(table: &Table) -> std::result::Result<Entry, String> {
         None => None,
     };
     Ok(Entry {
-        path,
+        paths,
         name,
         email,
         year,
+        origin,
     })
+}
+
+/// The files a contribution names: one `path`, or a nonempty `paths` array with no path twice.
+fn paths(table: &Table) -> std::result::Result<Vec<String>, String> {
+    let path = optional_string(table.get("path"), "path")?;
+    let Some(item) = table.get("paths") else {
+        return Ok(path.into_iter().collect());
+    };
+    if path.is_some() {
+        return Err("give one file as `path` or several as `paths`, not both".to_owned());
+    }
+    let Some(Value::Array(array)) = item.as_value() else {
+        return Err("`paths` must be an array of strings".to_owned());
+    };
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    for value in array {
+        let Value::String(path) = value else {
+            return Err("`paths` must be an array of strings".to_owned());
+        };
+        let path = path.value().clone();
+        if !seen.insert(clean(&path)) {
+            return Err(format!("`paths` names {path:?} twice"));
+        }
+        paths.push(path);
+    }
+    if paths.is_empty() {
+        return Err("`paths` must name at least one file".to_owned());
+    }
+    Ok(paths)
+}
+
+/// The contribution's `origin` and `license`, which come together and only on a contribution that names its files.
+fn origin(table: &Table, paths: &[String]) -> std::result::Result<Option<Origin>, String> {
+    let name = optional_string(table.get("origin"), "origin")?;
+    let license = optional_string(table.get("license"), "license")?;
+    let (name, license) = match (name, license) {
+        (None, None) => return Ok(None),
+        (Some(name), Some(license)) => (name, license),
+        (Some(_), None) => {
+            return Err("`origin` needs the `license` its files are released under".to_owned());
+        }
+        (None, Some(_)) => {
+            return Err(
+                "`license` needs the `origin` its files come from, which names their license file"
+                    .to_owned(),
+            );
+        }
+    };
+    if !is_origin_name(&name) {
+        return Err(format!(
+            "`origin` {name:?} must be lowercase ASCII letters and digits, in words joined by single hyphens, such as \"autobahn\" or \"protocol-hpack\", as it names the file `license-<origin>.md`"
+        ));
+    }
+    let license = match licenses::find(&license) {
+        Some(license) if *license == licenses::MIT => {
+            return Err(
+                "`license = \"MIT\"` is the default; omit `license` and `origin` for MIT files"
+                    .to_owned(),
+            );
+        }
+        Some(license) => license,
+        None => {
+            return Err(format!(
+                "unknown `license` {license:?}; expected the SPDX identifier {}",
+                licenses::known()
+            ));
+        }
+    };
+    if paths.is_empty() {
+        return Err(
+            "a contribution with an `origin` must name its files with `path` or `paths`".to_owned(),
+        );
+    }
+    Ok(Some(Origin { name, license }))
+}
+
+/// Whether `name` can name an origin: lowercase ASCII letters and digits, in words joined by single hyphens, so that `license-<name>.md` is a portable file name.
+pub(crate) fn is_origin_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('-').all(|word| {
+            !word.is_empty()
+                && word
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
 }
 
 // Names and emails end up in single-line comments and in `git check-mailmap`'s line-based output, so they may not contain control characters such as newlines. Surrounding whitespace is trimmed, as the mailmap does.
@@ -260,7 +408,7 @@ fn mailmap_names(root: &Path, executable: &str, entries: &[Entry]) -> Result<Vec
 
 // A path must name a tracked file, so that a mistyped path, or one left behind by a rename, fails instead of silently attributing nothing.
 fn check_paths(root: &Path, executable: &str, entries: &[Entry]) -> Result<()> {
-    if entries.iter().all(|entry| entry.path.is_none()) {
+    if entries.iter().all(|entry| entry.paths.is_empty()) {
         return Ok(());
     }
     let output = run_git(root, executable, &["ls-files", "--cached", "-z"], "")?;
@@ -270,11 +418,13 @@ fn check_paths(root: &Path, executable: &str, entries: &[Entry]) -> Result<()> {
         .map(|path| normalized(Path::new(path)))
         .collect();
     for (index, entry) in entries.iter().enumerate() {
-        if let Some(path) = &entry.path
-            && !tracked.contains(&normalized(Path::new(path)))
+        if let Some(path) = entry
+            .paths
+            .iter()
+            .find(|path| !tracked.contains(&normalized(Path::new(path))))
         {
             return Err(Error::new(format!(
-                "{FILE_NAME}: contribution {}: `path` {path:?} is not a tracked file; paths are relative to the repository root and must follow renames",
+                "{FILE_NAME}: contribution {}: {path:?} is not a tracked file; paths are relative to the repository root and must follow renames",
                 index + 1
             )));
         }
@@ -319,6 +469,15 @@ fn normalized(path: &Path) -> Vec<Component<'_>> {
     path.components()
         .filter(|component| !matches!(component, Component::CurDir))
         .collect()
+}
+
+/// The path as `git ls-files` writes a tracked file: its components, without `.`, joined by `/`.
+fn clean(path: &str) -> String {
+    normalized(Path::new(path))
+        .iter()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 #[cfg(test)]
@@ -403,14 +562,20 @@ author = { name = "builder[bot]", email = "bot@example.com" }
     #[test]
     fn matches_paths_regardless_of_a_leading_current_directory() {
         let contribution = Contribution {
-            path: Some("./src/lib.rs".to_owned()),
+            paths: vec!["./src/lib.rs".to_owned(), "src/./other.rs".to_owned()],
             author: "Alice".to_owned(),
             year: 2020,
+            origin: None,
         };
         assert!(contribution.applies_to(Path::new("src/lib.rs")));
+        assert!(contribution.applies_to(Path::new("./src/other.rs")));
         assert!(!contribution.applies_to(Path::new("src")));
+        assert_eq!(
+            contribution.paths().collect::<Vec<_>>(),
+            ["src/lib.rs", "src/other.rs"]
+        );
         let repository_wide = Contribution {
-            path: None,
+            paths: Vec::new(),
             ..contribution
         };
         assert!(!repository_wide.applies_to(Path::new("src/lib.rs")));
@@ -530,7 +695,7 @@ author = { name = "builder[bot]", email = "bot@example.com" }
                 .unwrap_err()
                 .to_string();
             assert!(
-                error.contains("contribution 1: `path`") && error.contains("not a tracked file"),
+                error.contains(&format!("contribution 1: {path:?} is not a tracked file")),
                 "{path}: {error}"
             );
         }
@@ -558,10 +723,11 @@ author = { name = "builder[bot]", email = "bot@example.com" }
         assert_eq!(
             entries,
             [Entry {
-                path: None,
+                paths: Vec::new(),
                 name: "Sam".to_owned(),
                 email: Some("sam@example.com".to_owned()),
                 year: 2020,
+                origin: None,
             }]
         );
         assert!(
@@ -625,6 +791,206 @@ author = { name = "builder[bot]", email = "bot@example.com" }
         assert_eq!(
             contributors.repository().last().unwrap().author(),
             "Author 4999"
+        );
+    }
+
+    fn contribution(fields: &str) -> String {
+        format!("[[contribution]]\n{fields}\ntime = 2020-01-01\nauthor = {{ name = \"A\" }}\n")
+    }
+
+    #[test]
+    fn parses_origins_licenses_and_several_paths() {
+        let entries = parse(&format!(
+            "{}{}",
+            contribution(
+                "paths = [\"src/a.rs\", \"./data/a.json\"]\norigin = \"autobahn\"\nlicense = \"Apache-2.0\""
+            ),
+            contribution("path = \"src/a.rs\"")
+        ))
+        .unwrap();
+        assert_eq!(entries[0].paths, ["src/a.rs", "./data/a.json"]);
+        assert_eq!(
+            entries[0].origin,
+            Some(Origin {
+                name: "autobahn".to_owned(),
+                license: &licenses::APACHE_2_0,
+            })
+        );
+        assert_eq!(entries[1].paths, ["src/a.rs"]);
+        assert_eq!(entries[1].origin, None);
+    }
+
+    #[test]
+    fn rejects_malformed_origins_licenses_and_paths() {
+        let cases = [
+            (
+                "path = \"a.rs\"\npaths = [\"b.rs\"]",
+                "`path` or several as `paths`, not both",
+            ),
+            ("paths = \"a.rs\"", "`paths` must be an array of strings"),
+            ("paths = [1]", "`paths` must be an array of strings"),
+            ("paths = []", "at least one file"),
+            ("paths = [\"a.rs\", \"./a.rs\"]", "names \"./a.rs\" twice"),
+            (
+                "path = \"a.rs\"\norigin = \"x\"",
+                "`origin` needs the `license`",
+            ),
+            (
+                "path = \"a.rs\"\nlicense = \"Apache-2.0\"",
+                "`license` needs the `origin`",
+            ),
+            (
+                "path = \"a.rs\"\norigin = 1\nlicense = \"Apache-2.0\"",
+                "`origin` must be a string",
+            ),
+            (
+                "path = \"a.rs\"\norigin = \"x\"\nlicense = 2",
+                "`license` must be a string",
+            ),
+            (
+                "path = \"a.rs\"\norigin = \"x\"\nlicense = \"MIT\"",
+                "`license = \"MIT\"` is the default",
+            ),
+            (
+                "path = \"a.rs\"\norigin = \"x\"\nlicense = \"apache-2.0\"",
+                "unknown `license` \"apache-2.0\"; expected the SPDX identifier `Apache-2.0` or `MIT`",
+            ),
+            (
+                "origin = \"x\"\nlicense = \"Apache-2.0\"",
+                "must name its files with `path` or `paths`",
+            ),
+        ];
+        for (fields, expected) in cases {
+            let error = parse(&contribution(fields)).unwrap_err();
+            assert!(error.starts_with("contribution 1: "), "{fields}: {error}");
+            assert!(error.contains(expected), "{fields}: {error}");
+        }
+        for name in [
+            "",
+            "Autobahn",
+            "auto_bahn",
+            "auto--bahn",
+            "-auto",
+            "auto-",
+            "../x",
+            "auto bahn",
+            "é",
+        ] {
+            let error = parse(&contribution(&format!(
+                "path = \"a.rs\"\norigin = {name:?}\nlicense = \"Apache-2.0\""
+            )))
+            .unwrap_err();
+            assert!(
+                error.contains("must be lowercase ASCII letters and digits"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_hyphenated_origin_names_of_letters_and_digits() {
+        for name in ["autobahn", "protocol-hpack", "h2", "rfc-6455-tests"] {
+            assert!(is_origin_name(name), "{name}");
+        }
+        for name in ["", "A", "a_b", "a--b", "a-", "-a", "a.b", "a/b"] {
+            assert!(!is_origin_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn rejects_an_origin_with_two_licenses_and_a_file_from_two_origins() {
+        // The table holds one license besides the default, so two licenses for one origin can only come from a contribution built directly.
+        let entry = |paths: &[&str], name: &str, license: &'static License| Entry {
+            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+            name: "A".to_owned(),
+            email: None,
+            year: 2020,
+            origin: Some(Origin {
+                name: name.to_owned(),
+                license,
+            }),
+        };
+        let plain = Entry {
+            origin: None,
+            ..entry(&["a.rs"], "x", &licenses::APACHE_2_0)
+        };
+        let error = check_origins(&[
+            entry(&["a.rs"], "x", &licenses::APACHE_2_0),
+            plain,
+            entry(&["b.rs"], "x", &licenses::MIT),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "contribution 3: origin `x` has license `MIT`, but contribution 1 gives it `Apache-2.0`"
+        );
+
+        let error = check_origins(&[
+            entry(&["a.rs"], "x", &licenses::APACHE_2_0),
+            entry(&["b.rs", "./a.rs"], "y", &licenses::APACHE_2_0),
+        ])
+        .unwrap_err();
+        assert!(
+            error.starts_with("contribution 2: \"./a.rs\" comes from origin `y`, but contribution 1 says it comes from `x`"),
+            "{error}"
+        );
+        assert!(
+            check_origins(&[
+                entry(&["a.rs"], "x", &licenses::APACHE_2_0),
+                entry(&["a.rs", "b.rs"], "x", &licenses::APACHE_2_0),
+            ])
+            .is_ok()
+        );
+
+        // Parsing checks them.
+        let error = parse(&format!(
+            "{}{}",
+            contribution("path = \"a.rs\"\norigin = \"x\"\nlicense = \"Apache-2.0\""),
+            contribution("path = \"a.rs\"\norigin = \"y\"\nlicense = \"Apache-2.0\"")
+        ))
+        .unwrap_err();
+        assert!(
+            error.starts_with("contribution 2: \"a.rs\" comes from origin `y`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn loads_origins_and_checks_every_path_is_tracked() {
+        let repository = GitRepository::new();
+        repository.write("src/a.rs", "pub fn a() {}\n");
+        repository.write("data/a.json", "{}\n");
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2026-01-02T03:04:05+00:00",
+            "Add files",
+        );
+        repository.write(
+            FILE_NAME,
+            contribution(
+                "paths = [\"src/a.rs\", \"./data/a.json\"]\norigin = \"autobahn\"\nlicense = \"Apache-2.0\"",
+            ),
+        );
+        let contributors = Contributors::load(repository.root()).unwrap();
+        let loaded = contributors.repository().next().unwrap();
+        assert_eq!(loaded.origin().unwrap().name, "autobahn");
+        assert_eq!(
+            loaded.paths().collect::<Vec<_>>(),
+            ["src/a.rs", "data/a.json"]
+        );
+        assert_eq!(contributors.file(Path::new("data/a.json")).count(), 1);
+
+        repository.write(
+            FILE_NAME,
+            contribution("paths = [\"src/a.rs\", \"src/b.rs\"]"),
+        );
+        let error = Contributors::load(repository.root())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("contribution 1: \"src/b.rs\" is not a tracked file"),
+            "{error}"
         );
     }
 }
