@@ -3,7 +3,7 @@
 
 use crate::contributors::{Contribution, Contributors};
 use bake::{Error, Result};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -39,9 +39,32 @@ impl Copyright {
     }
 }
 
-/// The repository's copyright: its whole Git history and every recorded contribution.
-pub(crate) fn repository(root: &Path, contributors: &Contributors) -> Result<Vec<Copyright>> {
-    collect(root, None, contributors.repository())
+/// The copyright of the repository's MIT files: its Git history, apart from commits that only change the `excluded` files, and every recorded contribution, apart from those that only name them.
+///
+/// `excluded` are the files that come from another origin, under another license, so that their authors are not listed as holders of the MIT License's copyright for them.
+pub(crate) fn repository(
+    root: &Path,
+    contributors: &Contributors,
+    excluded: &BTreeSet<String>,
+) -> Result<Vec<Copyright>> {
+    let mut years = collect_with_git(root, None, excluded, "git")?;
+    for contribution in contributors.repository() {
+        let mut paths = contribution.paths().peekable();
+        if paths.peek().is_none() || paths.any(|path| !excluded.contains(&path)) {
+            years.add(contribution.author(), contribution.year());
+        }
+    }
+    Ok(years.into_copyrights())
+}
+
+/// Merge copyright lists, giving each author one line, from their first year in any of them to their last.
+pub(crate) fn merge<'a>(copyrights: impl IntoIterator<Item = &'a Copyright>) -> Vec<Copyright> {
+    let mut years = Years::default();
+    for copyright in copyrights {
+        years.add(&copyright.author, copyright.first_year);
+        years.add(&copyright.author, copyright.last_year);
+    }
+    years.into_copyrights()
 }
 
 /// A file's copyright: its Git history, following renames, and the recorded contributions naming it.
@@ -71,32 +94,58 @@ pub(crate) fn rust_files(root: &Path) -> Result<Vec<String>> {
 }
 
 fn rust_files_with_git(root: &Path, executable: &str) -> Result<Vec<String>> {
+    let output = list_files(root, executable, &["*.rs"])?;
+    parse_rust_paths(&output)
+}
+
+/// Every tracked file outside `.git`, `target` and `vendor` directories, as for Rust files, whose path is UTF-8.
+///
+/// A path that is not UTF-8 cannot be named in `.contributors.toml`, so it can only be an MIT file, and is left out rather than failing the update, as only Rust paths did before.
+pub(crate) fn tracked_files(root: &Path) -> Result<Vec<String>> {
+    tracked_files_with_git(root, "git")
+}
+
+fn tracked_files_with_git(root: &Path, executable: &str) -> Result<Vec<String>> {
+    let output = list_files(root, executable, &[])?;
+    Ok(paths(&output)
+        .filter_map(|path| std::str::from_utf8(path).ok())
+        .filter(|path| is_project_path(path))
+        .map(str::to_owned)
+        .collect())
+}
+
+fn list_files(root: &Path, executable: &str, pathspecs: &[&str]) -> Result<Vec<u8>> {
     let output = git_command(root, executable)
-        .args(["ls-files", "--cached", "-z", "--", "*.rs"])
+        .args(["ls-files", "--cached", "-z", "--"])
+        .args(pathspecs)
         .output()?;
     ensure_success(&output.status, &output.stderr, "git ls-files")?;
+    Ok(output.stdout)
+}
 
-    parse_rust_paths(&output.stdout)
+fn paths(output: &[u8]) -> impl Iterator<Item = &[u8]> {
+    output
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+}
+
+fn is_project_path(path: &str) -> bool {
+    !path
+        .split('/')
+        .any(|part| matches!(part, ".git" | "target" | "vendor"))
 }
 
 fn parse_rust_paths(output: &[u8]) -> Result<Vec<String>> {
-    let mut paths = Vec::new();
-    for path in output.split(|byte| *byte == 0) {
-        if path.is_empty() {
-            continue;
-        }
+    let mut rust_paths = Vec::new();
+    for path in paths(output) {
         let path = std::str::from_utf8(path)
             .map_err(|error| Error::new(format!("tracked Rust path is not UTF-8: {error}")))?;
-        if path
-            .split('/')
-            .any(|part| matches!(part, ".git" | "target" | "vendor"))
-        {
-            continue;
+        if is_project_path(path) {
+            rust_paths.push(path.to_owned());
         }
-        paths.push(path.to_owned());
     }
 
-    Ok(paths)
+    Ok(rust_paths)
 }
 
 fn collect<'a>(
@@ -104,14 +153,19 @@ fn collect<'a>(
     path: Option<&Path>,
     contributions: impl IntoIterator<Item = &'a Contribution>,
 ) -> Result<Vec<Copyright>> {
-    let mut years = collect_with_git(root, path, "git")?;
+    let mut years = collect_with_git(root, path, &BTreeSet::new(), "git")?;
     for contribution in contributions {
         years.add(contribution.author(), contribution.year());
     }
     Ok(years.into_copyrights())
 }
 
-fn collect_with_git(root: &Path, path: Option<&Path>, executable: &str) -> Result<Years> {
+fn collect_with_git(
+    root: &Path,
+    path: Option<&Path>,
+    excluded: &BTreeSet<String>,
+    executable: &str,
+) -> Result<Years> {
     let ignored = ignored_revisions(root)?;
     let mut command = git_command(root, executable);
     command.args(["log", "--format=%H%x00%aN%x00%aI"]);
@@ -121,6 +175,12 @@ fn collect_with_git(root: &Path, path: Option<&Path>, executable: &str) -> Resul
     command
         .arg("--")
         .arg(path.unwrap_or_else(|| Path::new(".")));
+    // `literal`, so that a path holding `*`, `?` or `[` excludes only itself.
+    command.args(
+        excluded
+            .iter()
+            .map(|path| format!(":(exclude,literal){path}")),
+    );
 
     let output = command.output()?;
     ensure_success(&output.status, &output.stderr, "git log")?;
@@ -284,7 +344,12 @@ mod tests {
             "2024-04-05T06:07:08+00:00",
         );
 
-        let copyrights = super::repository(repository.root(), &Contributors::default()).unwrap();
+        let copyrights = super::repository(
+            repository.root(),
+            &Contributors::default(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(copyrights.len(), 1);
         assert_eq!(copyrights[0].statement(), "Copyright, 2018-2023, by Alice.");
     }
@@ -400,10 +465,28 @@ mod tests {
     #[test]
     fn reports_git_and_ignore_file_failures() {
         let directory = tempfile::tempdir().unwrap();
-        assert!(repository(directory.path(), &Contributors::default()).is_err());
+        assert!(repository(directory.path(), &Contributors::default(), &BTreeSet::new()).is_err());
         assert!(rust_files(directory.path()).is_err());
         assert!(rust_files_with_git(directory.path(), "missing-git-for-test").is_err());
-        assert!(collect_with_git(directory.path(), None, "missing-git-for-test").is_err());
+        assert!(tracked_files(directory.path()).is_err());
+        assert!(
+            file(
+                directory.path(),
+                Path::new("src/lib.rs"),
+                &Contributors::default()
+            )
+            .is_err()
+        );
+        assert!(tracked_files_with_git(directory.path(), "missing-git-for-test").is_err());
+        assert!(
+            collect_with_git(
+                directory.path(),
+                None,
+                &BTreeSet::new(),
+                "missing-git-for-test"
+            )
+            .is_err()
+        );
 
         let repository = GitRepository::new();
         repository.write("src/lib.rs", "pub fn fixture() {}\n");
@@ -415,7 +498,14 @@ mod tests {
         );
         fs::create_dir(repository.root().join(".git-blame-ignore-revs")).unwrap();
 
-        assert!(super::repository(repository.root(), &Contributors::default()).is_err());
+        assert!(
+            super::repository(
+                repository.root(),
+                &Contributors::default(),
+                &BTreeSet::new()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -484,7 +574,9 @@ mod tests {
             ["Copyright, 2026, by Carol."]
         );
         assert_eq!(
-            statements(super::repository(repository.root(), &contributors).unwrap()),
+            statements(
+                super::repository(repository.root(), &contributors, &BTreeSet::new()).unwrap()
+            ),
             [
                 "Copyright, 2018, by Dana.",
                 "Copyright, 2021, by Wander.",
@@ -492,5 +584,120 @@ mod tests {
                 "Copyright, 2026, by Carol.",
             ]
         );
+    }
+
+    #[test]
+    fn lists_every_tracked_project_file_with_a_utf8_path() {
+        let repository = GitRepository::new();
+        repository.write("Cargo.toml", "[package]\n");
+        repository.write("data/a.json", "{}\n");
+        repository.write("vendor/dependency/Cargo.toml", "[package]\n");
+        repository.write("target/out.txt", "\n");
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2020-01-02T03:04:05+00:00",
+            "Add files",
+        );
+        assert_eq!(
+            tracked_files(repository.root()).unwrap(),
+            ["Cargo.toml", "data/a.json"]
+        );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::OsStr::from_bytes(b"data/\xff.json");
+            fs::write(repository.root().join(name), "{}\n").unwrap();
+            assert_success(&repository.git(&["add", "--all"]));
+            assert_eq!(
+                tracked_files(repository.root()).unwrap(),
+                ["Cargo.toml", "data/a.json"]
+            );
+        }
+    }
+
+    #[test]
+    fn leaves_out_commits_and_contributions_on_excluded_files_only() {
+        let repository = GitRepository::new();
+        repository.write("src/lib.rs", "pub fn lib() {}\n");
+        repository.write("src/ported[1].rs", "pub fn ported() {}\n");
+        commit(
+            &repository,
+            "Alice",
+            "alice@example.com",
+            "2020-01-02T03:04:05+00:00",
+        );
+        repository.write("src/ported[1].rs", "pub fn changed() {}\n");
+        commit(
+            &repository,
+            "Bob",
+            "bob@example.com",
+            "2021-01-02T03:04:05+00:00",
+        );
+        // A glob would match this file too, so the exclusion must be literal.
+        repository.write("src/ported1.rs", "pub fn other() {}\n");
+        commit(
+            &repository,
+            "Carol",
+            "carol@example.com",
+            "2022-01-02T03:04:05+00:00",
+        );
+        repository.write(
+            ".contributors.toml",
+            concat!(
+                "[[contribution]]\npath = \"src/ported[1].rs\"\ntime = 2010-01-01\n",
+                "origin = \"upstream\"\nlicense = \"Apache-2.0\"\nauthor = { name = \"Upstream\" }\n\n",
+                "[[contribution]]\npaths = [\"src/ported[1].rs\", \"src/lib.rs\"]\ntime = 2011-01-01\n",
+                "author = { name = \"Both\" }\n\n",
+                "[[contribution]]\ntime = 2012-01-01\nauthor = { name = \"Everywhere\" }\n",
+            ),
+        );
+        let contributors = Contributors::load(repository.root()).unwrap();
+        let statements = |copyrights: Vec<Copyright>| {
+            copyrights
+                .iter()
+                .map(Copyright::statement)
+                .collect::<Vec<_>>()
+        };
+        let excluded = BTreeSet::from(["src/ported[1].rs".to_owned()]);
+        assert_eq!(
+            statements(super::repository(repository.root(), &contributors, &excluded).unwrap()),
+            [
+                "Copyright, 2011, by Both.",
+                "Copyright, 2012, by Everywhere.",
+                "Copyright, 2020, by Alice.",
+                "Copyright, 2022, by Carol.",
+            ]
+        );
+        assert_eq!(
+            statements(
+                super::repository(repository.root(), &contributors, &BTreeSet::new()).unwrap()
+            ),
+            [
+                "Copyright, 2010, by Upstream.",
+                "Copyright, 2011, by Both.",
+                "Copyright, 2012, by Everywhere.",
+                "Copyright, 2020, by Alice.",
+                "Copyright, 2021, by Bob.",
+                "Copyright, 2022, by Carol.",
+            ]
+        );
+    }
+
+    #[test]
+    fn merges_copyright_lists_by_author() {
+        let merged = merge(&[
+            Copyright::new(2020, 2021, "Alice"),
+            Copyright::new(2024, 2024, "Bob"),
+            Copyright::new(2018, 2019, "Alice"),
+        ]);
+        assert_eq!(
+            merged.iter().map(Copyright::statement).collect::<Vec<_>>(),
+            [
+                "Copyright, 2018-2021, by Alice.",
+                "Copyright, 2024, by Bob."
+            ]
+        );
+        assert!(merge(&[]).is_empty());
     }
 }

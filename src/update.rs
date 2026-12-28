@@ -3,38 +3,26 @@
 
 use crate::authorship::{self, Copyright};
 use crate::contributors::Contributors;
+use crate::licenses;
+use crate::licensing::{self, Licensing};
+use crate::packages;
 use crate::source;
 use bake::{Error, Result};
 use base_markdown::{
     Document, ParseOptions, normalize_markdown,
     stream::{EventKind, Tag},
 };
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-const MIT_LICENSE: &str = r#"Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE."#;
-
 use crate::UpdateSummary;
 
-/// Refresh `license.md`, remove the README's License section, and rewrite tracked Rust source headers from the authorship of `root`: its Git history and the contributions recorded in `.contributors.toml`.
+/// Refresh `license.md` and each origin's `license-<origin>.md`, remove the README's License section, and rewrite tracked Rust source headers from the authorship of `root`: its Git history and the contributions recorded in `.contributors.toml`.
+///
+/// Nothing is written when a package's `license` does not match its files' licenses, or a license file cannot be written.
 pub fn update(root: &Path) -> Result<UpdateSummary> {
     update_with(root, &mut FileOperations)
 }
@@ -62,12 +50,21 @@ trait UpdateOperations {
         Contributors::load(root)
     }
 
-    fn repository(&mut self, root: &Path, contributors: &Contributors) -> Result<Vec<Copyright>> {
-        authorship::repository(root, contributors)
+    fn repository(
+        &mut self,
+        root: &Path,
+        contributors: &Contributors,
+        excluded: &BTreeSet<String>,
+    ) -> Result<Vec<Copyright>> {
+        authorship::repository(root, contributors, excluded)
     }
 
     fn rust_files(&mut self, root: &Path) -> Result<Vec<String>> {
         authorship::rust_files(root)
+    }
+
+    fn tracked_files(&mut self, root: &Path) -> Result<Vec<String>> {
+        authorship::tracked_files(root)
     }
 
     fn file(
@@ -81,6 +78,11 @@ trait UpdateOperations {
 
     fn read_file(&mut self, path: &Path) -> Result<String> {
         Ok(fs::read_to_string(path)?)
+    }
+
+    /// Read a file that may not exist.
+    fn read_existing(&mut self, path: &Path) -> Result<Option<String>> {
+        read_existing(path)
     }
 
     fn replace_if_changed(&mut self, path: &Path, contents: &str) -> Result<bool> {
@@ -115,11 +117,57 @@ impl UpdateOperations for CheckOperations {
 fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<UpdateSummary> {
     // Load recorded contributions once; every file's lookup filters them.
     let contributors = operations.contributors(root)?;
-    let repository_copyrights = operations.repository(root, &contributors)?;
+    let licensing = Licensing::new(&contributors);
+    let tracked = operations.tracked_files(root)?;
+
+    let mut manifests = BTreeMap::new();
+    for path in tracked
+        .iter()
+        .filter(|path| path.rsplit('/').next() == Some("Cargo.toml"))
+    {
+        if let Some(contents) = operations.read_existing(&root.join(path))? {
+            manifests.insert(path.clone(), contents);
+        }
+    }
+    let packages = packages::packages(&manifests);
+    licensing
+        .check_packages(&packages, &tracked)
+        .map_err(Error::new)?;
+
+    let documents = licensing.documents(&packages);
+    check_stale_documents(root, operations, &tracked, &packages, &documents)?;
+
+    // Each file's copyright, found once, for its own header and for the license files that cover it.
+    let mut copyrights = FileCopyrights {
+        root,
+        contributors: &contributors,
+        found: HashMap::new(),
+    };
+
+    // Render every license file before writing any, so that one that cannot be written leaves the repository as it was.
+    let mut rendered = Vec::new();
+    for document in &documents {
+        let path = root.join(&document.path);
+        let existing = operations.read_existing(&path)?;
+        let mut covered = Vec::new();
+        for file in &document.files {
+            covered.extend(copyrights.get(operations, file)?);
+        }
+        let contents = document
+            .render(&authorship::merge(&covered), existing.as_deref())
+            .map_err(Error::new)?;
+        rendered.push((path, contents));
+    }
+
+    let repository_copyrights =
+        operations.repository(root, &contributors, &licensing.origin_files())?;
     let mut summary = UpdateSummary::default();
 
     let license_path = root.join("license.md");
-    let license = license_document(&repository_copyrights);
+    let license = license_document(
+        &repository_copyrights,
+        licensing::pointer(&documents).as_deref(),
+    );
     if operations.replace_if_changed(&license_path, &license)? {
         summary.files_changed += 1;
     }
@@ -133,14 +181,20 @@ fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<Up
         }
     }
 
+    for (path, contents) in rendered {
+        if operations.replace_if_changed(&path, &contents)? {
+            summary.files_changed += 1;
+        }
+    }
+
     for relative_path in operations.rust_files(root)? {
         let path = root.join(&relative_path);
         if !path.is_file() {
             continue;
         }
 
-        let copyrights = operations.file(root, Path::new(&relative_path), &contributors)?;
-        if copyrights.is_empty() {
+        let file_copyrights = copyrights.get(operations, &relative_path)?;
+        if file_copyrights.is_empty() {
             continue;
         }
 
@@ -150,7 +204,11 @@ fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<Up
         if source::is_generated(&contents) {
             continue;
         }
-        let updated = source::update_source(&contents, &copyrights);
+        let updated = source::update_source(
+            &contents,
+            licensing.license(&relative_path),
+            &file_copyrights,
+        );
         if operations.replace_if_changed(&path, &updated)? {
             summary.files_changed += 1;
         }
@@ -160,9 +218,76 @@ fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<Up
     Ok(summary)
 }
 
+/// Each file's copyright, found once, since a file an origin's license files cover is listed at the root and in its package, and its Rust header needs it too.
+struct FileCopyrights<'a> {
+    root: &'a Path,
+    contributors: &'a Contributors,
+    found: HashMap<String, Vec<Copyright>>,
+}
+
+impl FileCopyrights<'_> {
+    fn get(
+        &mut self,
+        operations: &mut impl UpdateOperations,
+        path: &str,
+    ) -> Result<Vec<Copyright>> {
+        if let Some(copyrights) = self.found.get(path) {
+            return Ok(copyrights.clone());
+        }
+        let copyrights = operations.file(self.root, Path::new(path), self.contributors)?;
+        self.found.insert(path.to_owned(), copyrights.clone());
+        Ok(copyrights)
+    }
+}
+
+/// Fail on a license file that `license:update` wrote for an origin that no longer has files there, so that it is removed rather than left describing files it no longer covers.
+///
+/// Only tracked `license-<origin>.md` files at the root or in a package directory, holding the marker that ends what `license:update` writes, are its own; others, such as a hand-written license for a package's fonts, are left alone.
+fn check_stale_documents(
+    root: &Path,
+    operations: &mut impl UpdateOperations,
+    tracked: &[String],
+    packages: &[packages::Package],
+    documents: &[licensing::Document],
+) -> Result<()> {
+    let expected: BTreeSet<&str> = documents
+        .iter()
+        .map(|document| document.path.as_str())
+        .collect();
+    for path in tracked {
+        let Some(origin) = licensing::document_origin(path) else {
+            continue;
+        };
+        let directory = packages::directory(path);
+        let in_package = directory.is_empty()
+            || packages
+                .iter()
+                .any(|package| package.directory == directory);
+        if !in_package || expected.contains(path.as_str()) {
+            continue;
+        }
+        if operations
+            .read_existing(&root.join(path))?
+            .is_some_and(|contents| contents.contains(licensing::MARKER))
+        {
+            let place = if directory.is_empty() {
+                "the repository".to_owned()
+            } else {
+                directory.to_owned()
+            };
+            return Err(Error::new(format!(
+                "{path} is the license file of origin `{origin}`, but `.contributors.toml` attributes no file in {place} to it; remove it, or record the files there that come from `{origin}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Render `license.md` as `base_markdown::normalize_markdown` writes it, the normalization the Base project release hook applies afterwards, so normalizing leaves the file unchanged and [`check`] agrees with the released file.
-fn license_document(copyrights: &[Copyright]) -> String {
-    let mut output = String::from("# MIT License\n\n");
+///
+/// The `pointer`, when other license files exist, ends it, as an HTML comment, which GitHub's license detection ignores.
+fn license_document(copyrights: &[Copyright], pointer: Option<&str>) -> String {
+    let mut output = format!("{}\n\n", licenses::MIT.title);
     for copyright in copyrights {
         output.push_str(&copyright.statement());
         output.push_str("  \n");
@@ -170,9 +295,22 @@ fn license_document(copyrights: &[Copyright]) -> String {
     if !copyrights.is_empty() {
         output.push('\n');
     }
-    output.push_str(MIT_LICENSE);
-    output.push('\n');
+    output.push_str(licenses::MIT.text);
+    if let Some(pointer) = pointer {
+        output.push('\n');
+        output.push_str(pointer);
+        output.push('\n');
+    }
     normalize_markdown(&output).expect("the license document is valid Markdown")
+}
+
+/// Read a file, or `None` when it does not exist.
+fn read_existing(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::new(format!("{}: {error}", path.display()))),
+    }
 }
 
 fn remove_license_section(source: &str) -> String {
@@ -278,7 +416,7 @@ fn write_temporary_file<T: TemporaryReplacementFile>(
 mod tests {
     use super::*;
     use crate::authorship::Copyright;
-    use crate::test_support::GitRepository;
+    use crate::test_support::{GitRepository, assert_success};
     use std::fs;
     use tempfile::tempdir;
 
@@ -306,8 +444,14 @@ mod tests {
             &mut self,
             _root: &Path,
             _contributors: &Contributors,
+            _excluded: &BTreeSet<String>,
         ) -> Result<Vec<Copyright>> {
             self.error("repository")?;
+            Ok(Vec::new())
+        }
+
+        fn tracked_files(&mut self, _root: &Path) -> Result<Vec<String>> {
+            self.error("tracked-files")?;
             Ok(Vec::new())
         }
 
@@ -392,13 +536,16 @@ mod tests {
 
     #[test]
     fn renders_license_copyrights_with_an_optional_author_section() {
-        let empty = license_document(&[]);
+        let empty = license_document(&[], None);
         assert!(empty.starts_with("# MIT License\n\nPermission is hereby granted"));
 
-        let with_authors = license_document(&[
-            Copyright::new(2020, 2020, "Alice"),
-            Copyright::new(2021, 2024, "Bob."),
-        ]);
+        let with_authors = license_document(
+            &[
+                Copyright::new(2020, 2020, "Alice"),
+                Copyright::new(2021, 2024, "Bob."),
+            ],
+            None,
+        );
         assert!(with_authors.starts_with(
             "# MIT License\n\nCopyright, 2020, by Alice.\\\nCopyright, 2021-2024, by Bob.\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software"
         ));
@@ -409,7 +556,7 @@ mod tests {
         assert!(with_authors.ends_with("DEALINGS IN THE SOFTWARE.\n"));
         assert_eq!(with_authors.lines().count(), 10);
 
-        let single = license_document(&[Copyright::new(2026, 2026, "Alice")]);
+        let single = license_document(&[Copyright::new(2026, 2026, "Alice")], None);
         assert!(single.starts_with("# MIT License\n\nCopyright, 2026, by Alice.\n\nPermission"));
     }
 
@@ -424,7 +571,7 @@ mod tests {
                 Copyright::new(2026, 2026, "[Bracket](Name)"),
             ],
         ] {
-            let document = license_document(&copyrights);
+            let document = license_document(&copyrights, None);
             assert_eq!(normalize_markdown(&document).unwrap(), document);
         }
     }
@@ -736,6 +883,7 @@ mod tests {
     fn propagates_errors_from_each_project_update_stage() {
         for failure in [
             "contributors",
+            "tracked-files",
             "repository",
             "replace-license",
             "replace-readme",
@@ -907,5 +1055,316 @@ mod tests {
             TemporaryReplacementFile::persist(temporary, &directory.path().join("missing/target"))
                 .is_err()
         );
+    }
+
+    /// A workspace whose suite package holds files ported from an origin under the Apache License 2.0, and a data file that came with them.
+    fn ported_repository() -> GitRepository {
+        let repository = GitRepository::new();
+        repository.write(
+            "Cargo.toml",
+            "[package]\nname = \"root\"\nlicense = \"MIT\"\n\n[workspace]\nmembers = [\"crates/suite\"]\n",
+        );
+        repository.write("src/lib.rs", "pub fn root() {}\n");
+        repository.write(
+            "crates/suite/Cargo.toml",
+            "[package]\nname = \"suite\"\nlicense = \"MIT AND Apache-2.0\"\n",
+        );
+        repository.write("crates/suite/src/lib.rs", "pub mod ported;\n");
+        repository.write(
+            "crates/suite/src/ported.rs",
+            "// Ported from Upstream, and modified by Alice in 2024, as `license-upstream.md` lists.\n\npub fn ported() {}\n",
+        );
+        repository.write("crates/suite/data/cases.json", "{}\n");
+        repository.write(
+            ".contributors.toml",
+            concat!(
+                "[[contribution]]\n",
+                "paths = [\"crates/suite/src/ported.rs\", \"crates/suite/data/cases.json\"]\n",
+                "origin = \"upstream\"\n",
+                "license = \"Apache-2.0\"\n",
+                "time = 2011-05-01\n",
+                "author = { name = \"Upstream GmbH\" }\n",
+            ),
+        );
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2024-01-02T03:04:05+00:00",
+            "Add the suite",
+        );
+        repository.write("src/lib.rs", "pub fn root() {}\npub fn more() {}\n");
+        repository.commit(
+            "Bob",
+            "bob@example.com",
+            "2025-01-02T03:04:05+00:00",
+            "Change the root",
+        );
+        repository
+    }
+
+    #[test]
+    fn writes_each_origins_license_files_and_headers_and_points_license_md_to_them() {
+        let repository = ported_repository();
+        let read = |path: &str| fs::read_to_string(repository.root().join(path)).unwrap();
+
+        assert_eq!(
+            check(repository.root()).unwrap(),
+            [
+                PathBuf::from("license.md"),
+                PathBuf::from("license-upstream.md"),
+                PathBuf::from("crates/suite/license-upstream.md"),
+                PathBuf::from("crates/suite/src/lib.rs"),
+                PathBuf::from("crates/suite/src/ported.rs"),
+                PathBuf::from("src/lib.rs"),
+            ]
+        );
+        assert_eq!(
+            update(repository.root()).unwrap(),
+            UpdateSummary {
+                source_files: 3,
+                files_changed: 6,
+            }
+        );
+
+        // Upstream GmbH holds no copyright of the MIT files.
+        let license = read("license.md");
+        assert!(
+            license.starts_with("# MIT License\n\nCopyright, 2024, by Alice.\\\nCopyright, 2025, by Bob.\n\nPermission"),
+            "{license}"
+        );
+        assert!(
+            license.ends_with("SOFTWARE.\n\n<!-- Some files are released under other licenses, which license-upstream.md lists. -->\n"),
+            "{license}"
+        );
+        assert_eq!(normalize_markdown(&license).unwrap(), license);
+
+        let suite = read("crates/suite/license-upstream.md");
+        assert!(
+            suite.starts_with("# Apache License\n\nVersion 2.0, January 2004\n\nCopyright, 2011, by Upstream GmbH.\\\nCopyright, 2024, by Alice.\n\n```text\n"),
+            "{suite}"
+        );
+        assert!(
+            suite.ends_with(&format!(
+                "```\n\n## Files\n\nThe license above applies to these files, which come from `upstream`:\n\n- `data/cases.json`\n- `src/ported.rs`\n\n{}\n",
+                licensing::MARKER
+            )),
+            "{suite}"
+        );
+        let root = read("license-upstream.md");
+        assert!(
+            root.contains("- `crates/suite/data/cases.json`\n- `crates/suite/src/ported.rs`\n"),
+            "{root}"
+        );
+
+        assert_eq!(
+            read("crates/suite/src/ported.rs"),
+            "// Released under the Apache License 2.0.\n// Copyright, 2011, by Upstream GmbH.\n// Copyright, 2024, by Alice.\n\n// Ported from Upstream, and modified by Alice in 2024, as `license-upstream.md` lists.\n\npub fn ported() {}\n"
+        );
+        assert!(
+            read("crates/suite/src/lib.rs")
+                .starts_with("// Released under the MIT License.\n// Copyright, 2024, by Alice.\n")
+        );
+
+        // Notices written after the marker are kept by the next update.
+        let notices = format!("{suite}\n## The changes\n\nAlice ported the cases.\n");
+        fs::write(
+            repository.root().join("crates/suite/license-upstream.md"),
+            &notices,
+        )
+        .unwrap();
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2024-02-02T03:04:05+00:00",
+            "Write the license files",
+        );
+        assert!(check(repository.root()).unwrap().is_empty());
+        assert_eq!(update(repository.root()).unwrap().files_changed, 0);
+        assert_eq!(read("crates/suite/license-upstream.md"), notices);
+    }
+
+    #[test]
+    fn refuses_a_package_license_that_does_not_match_its_files_before_writing() {
+        let repository = ported_repository();
+        repository.write(
+            "crates/suite/Cargo.toml",
+            "[package]\nname = \"suite\"\nlicense = \"MIT\"\n",
+        );
+        let error = update(repository.root()).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "crates/suite/Cargo.toml: the package's files are released under `MIT` and `Apache-2.0`, but its `license` is \"MIT\"; set `license = \"MIT AND Apache-2.0\"`"
+        );
+        assert!(check(repository.root()).is_err());
+        assert!(!repository.root().join("license.md").exists());
+        assert!(!repository.root().join("license-upstream.md").exists());
+    }
+
+    #[test]
+    fn refuses_to_replace_a_hand_written_license_file_before_writing() {
+        let repository = ported_repository();
+        repository.write(
+            "crates/suite/license-upstream.md",
+            "# Apache License 2.0\n\nBy hand.\n",
+        );
+        let error = update(repository.root()).unwrap_err().to_string();
+        assert!(
+            error.starts_with(
+                "crates/suite/license-upstream.md was not written by `cargo bake license:update`"
+            ),
+            "{error}"
+        );
+        assert!(!repository.root().join("license.md").exists());
+    }
+
+    #[test]
+    fn refuses_a_license_file_whose_origin_has_no_files_there() {
+        let repository = ported_repository();
+        update(repository.root()).unwrap();
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2024-02-02T03:04:05+00:00",
+            "Write the license files",
+        );
+        // The ported file moves to the root package, so the suite's license file is left behind.
+        assert_success(&repository.git(&["mv", "crates/suite/src/ported.rs", "src/ported.rs"]));
+        fs::create_dir(repository.root().join("data")).unwrap();
+        assert_success(&repository.git(&["mv", "crates/suite/data/cases.json", "data/cases.json"]));
+        repository.write(
+            ".contributors.toml",
+            "[[contribution]]\npaths = [\"src/ported.rs\", \"data/cases.json\"]\norigin = \"upstream\"\nlicense = \"Apache-2.0\"\ntime = 2011-05-01\nauthor = { name = \"Upstream GmbH\" }\n",
+        );
+        repository.write(
+            "Cargo.toml",
+            "[package]\nname = \"root\"\nlicense = \"MIT AND Apache-2.0\"\n",
+        );
+        repository.write(
+            "crates/suite/Cargo.toml",
+            "[package]\nname = \"suite\"\nlicense = \"MIT\"\n",
+        );
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2024-03-02T03:04:05+00:00",
+            "Move the ported file",
+        );
+        let error = check(repository.root()).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "crates/suite/license-upstream.md is the license file of origin `upstream`, but `.contributors.toml` attributes no file in crates/suite to it; remove it, or record the files there that come from `upstream`"
+        );
+
+        // A hand-written file of the same form is not bake-license's, and neither is one outside a package directory.
+        fs::write(
+            repository.root().join("crates/suite/license-upstream.md"),
+            "# Fonts\n",
+        )
+        .unwrap();
+        repository.write(
+            "docs/license-upstream.md",
+            format!("{}\n", licensing::MARKER),
+        );
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2024-04-02T03:04:05+00:00",
+            "Replace the suite's license file",
+        );
+        assert!(check(repository.root()).is_ok());
+
+        // Without its origin, the root file is stale too.
+        assert_success(&repository.git(&["rm", "--quiet", "crates/suite/license-upstream.md"]));
+        repository.write(".contributors.toml", "");
+        repository.write(
+            "Cargo.toml",
+            "[package]\nname = \"root\"\nlicense = \"MIT\"\n",
+        );
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2024-05-02T03:04:05+00:00",
+            "Remove the origin",
+        );
+        let error = check(repository.root()).unwrap_err().to_string();
+        assert!(
+            error.starts_with("license-upstream.md is the license file of origin `upstream`, but `.contributors.toml` attributes no file in the repository to it"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn reports_unreadable_manifests_and_license_files() {
+        let repository = ported_repository();
+        fs::remove_file(repository.root().join("crates/suite/Cargo.toml")).unwrap();
+        fs::create_dir(repository.root().join("crates/suite/Cargo.toml")).unwrap();
+        let error = update(repository.root()).unwrap_err().to_string();
+        assert!(error.contains("crates/suite/Cargo.toml"), "{error}");
+
+        let repository = ported_repository();
+        fs::create_dir(repository.root().join("license-upstream.md")).unwrap();
+        let error = update(repository.root()).unwrap_err().to_string();
+        assert!(error.contains("license-upstream.md"), "{error}");
+
+        // A deleted manifest is no longer a package, as a deleted source gets no header.
+        let repository = ported_repository();
+        fs::remove_file(repository.root().join("crates/suite/Cargo.toml")).unwrap();
+        let error = update(repository.root()).unwrap_err().to_string();
+        assert!(
+            error.starts_with("Cargo.toml: the package's files are released under"),
+            "{error}"
+        );
+
+        // A tracked license file that cannot be read, where it could be stale, is reported too.
+        let repository = ported_repository();
+        repository.write("crates/suite/license-other.md", "\n");
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2024-02-02T03:04:05+00:00",
+            "Add another license file",
+        );
+        fs::remove_file(repository.root().join("crates/suite/license-other.md")).unwrap();
+        fs::create_dir(repository.root().join("crates/suite/license-other.md")).unwrap();
+        let error = update(repository.root()).unwrap_err().to_string();
+        assert!(error.contains("crates/suite/license-other.md"), "{error}");
+    }
+
+    #[test]
+    fn reports_errors_finding_a_license_files_copyrights() {
+        struct FailingFile;
+
+        impl UpdateOperations for FailingFile {
+            fn file(
+                &mut self,
+                _root: &Path,
+                _path: &Path,
+                _contributors: &Contributors,
+            ) -> Result<Vec<Copyright>> {
+                Err(Error::new("injected file failure"))
+            }
+        }
+
+        let repository = ported_repository();
+        let error = update_with(repository.root(), &mut FailingFile).unwrap_err();
+        assert_eq!(error.to_string(), "injected file failure");
+    }
+
+    #[test]
+    fn reports_errors_writing_a_license_file() {
+        struct FailingDocument;
+
+        impl UpdateOperations for FailingDocument {
+            fn replace_if_changed(&mut self, path: &Path, contents: &str) -> Result<bool> {
+                if licensing::document_origin(&path.to_string_lossy()).is_some() {
+                    return Err(Error::new("injected document failure"));
+                }
+                replace_if_changed(path, contents)
+            }
+        }
+
+        let repository = ported_repository();
+        let error = update_with(repository.root(), &mut FailingDocument).unwrap_err();
+        assert_eq!(error.to_string(), "injected document failure");
     }
 }

@@ -1,6 +1,6 @@
 # `bake-license`
 
-`bake-license` provides a Bake task for maintaining the MIT license file and copyright headers in Rust projects.
+`bake-license` provides a Bake task for maintaining the license files and copyright headers of Rust projects released under the MIT License, with files ported from projects under other licenses.
 
 ## Motivation
 
@@ -22,7 +22,7 @@ Run the updater:
 cargo bake license:update
 ```
 
-The task updates `license.md` and tracked Rust source headers, honoring `.mailmap` and `.git-blame-ignore-revs`. It skips bot accounts ending in `[bot]`. Existing Rust documentation comments are retained. The header goes at the top of each file, after any byte order mark and shebang line and before inner attributes such as `#![doc = ...]` and `//!` documentation, where `rustfmt` leaves it unchanged. Commit new files before running the task if they should receive copyright headers. Every tracked Rust file receives a header, including test fixtures such as trybuild compile-fail cases under `tests/ui/`; regenerate their compiler-output snapshots, for trybuild with `TRYBUILD=overwrite cargo test`, after a header changes their line numbers.
+The task updates `license.md`, the license file of each origin of files under another license, and tracked Rust source headers, honoring `.mailmap` and `.git-blame-ignore-revs`. It skips bot accounts ending in `[bot]`. Existing Rust documentation comments are retained. The header goes at the top of each file, after any byte order mark and shebang line and before inner attributes such as `#![doc = ...]` and `//!` documentation, where `rustfmt` leaves it unchanged. Commit new files before running the task if they should receive copyright headers. Every tracked Rust file receives a header, including test fixtures such as trybuild compile-fail cases under `tests/ui/`; regenerate their compiler-output snapshots, for trybuild with `TRYBUILD=overwrite cargo test`, after a header changes their line numbers.
 
 Check that nothing needs updating, without writing any file:
 
@@ -30,7 +30,7 @@ Check that nothing needs updating, without writing any file:
 cargo bake license:check
 ```
 
-The check fails when `license:update` would change `license.md`, the README, or any Rust source header, naming each file and the command that fixes it. Run it in pull request CI, so a missing or stale header is fixed in the pull request that introduces it rather than by a later release. Copyright lines come from the Git history, so the check refuses a shallow clone; in GitHub Actions, check out the commits under review with `fetch-depth: 0`. The shared [Testing guide](https://github.com/base-rs/bake-test/blob/main/context/testing.md) gives the standard workflow job.
+The check fails when `license:update` would change `license.md`, an origin's license file, the README, or any Rust source header, naming each file and the command that fixes it, and when a package's `license` does not match its files' licenses. Run it in pull request CI, so a missing or stale header is fixed in the pull request that introduces it rather than by a later release. Copyright lines come from the Git history, so the check refuses a shallow clone; in GitHub Actions, check out the commits under review with `fetch-depth: 0`. The shared [Testing guide](https://github.com/base-rs/bake-test/blob/main/context/testing.md) gives the standard workflow job.
 
 A pull request is checked against its own commits. A squash merge records one author at the merge date, so a pull request with commits by several authors, one merged in a later year, or one that changes a file also changed on the base branch since it branched can leave headers on the base branch that the next update changes. The check on pushes to the base branch reports them; fix them with `license:update` before releasing.
 
@@ -47,7 +47,28 @@ time = 2021-02-12T12:19:44+01:00
 author = { name = "Wander Hillen", email = "wjw.hillen@gmail.com" }
 ```
 
-Each contribution counts like a commit by its author in that year. One naming a `path` adds to that file's header; the path is relative to the repository root and must name a tracked file, so update it when the file is renamed. One without a `path` adds only to `license.md`, which counts every contribution. `time` is a TOML date or date-time. Names and emails are trimmed and may not contain control characters. Authors with an `email` are mapped through `.mailmap`, and bot authors are skipped, as for commits. Malformed entries and untracked paths fail the update, naming the contribution. The format follows the Ruby `bake-modernize` task's `.contributors.yaml`.
+Each contribution counts like a commit by its author in that year. One naming a `path`, or several files as `paths = ["src/a.rs", "src/b.rs"]`, adds to each file's header; paths are relative to the repository root and must name tracked files, so update them when a file is renamed. One without a path adds only to `license.md`, which counts every contribution except those to files from another origin. `time` is a TOML date or date-time. Names and emails are trimmed and may not contain control characters. Authors with an `email` are mapped through `.mailmap`, and bot authors are skipped, as for commits. Malformed entries and untracked paths fail the update, naming the contribution. The format follows the Ruby `bake-modernize` task's `.contributors.yaml`.
+
+### Files under another license
+
+Every file is released under the MIT License unless the contribution that brought it into the repository says where it came from and under which license, with `origin` and `license`:
+
+```toml
+[[contribution]]
+paths = ["crates/suite/src/autobahn.rs", "crates/suite/data/data1.json"]
+origin = "autobahn"
+license = "Apache-2.0"
+time = 2011-11-01
+author = { name = "typedef int GmbH" }
+```
+
+`license` is an SPDX identifier that bake-license knows: `Apache-2.0`, or `MIT`, the default, which needs no entry. `origin` names the project the files came from, in lowercase ASCII letters and digits joined by single hyphens, as it names their license file. A file has one license, so it can come from one origin only, and every contribution from an origin gives it the same license. Contributions without an origin can name its files too, and add their authors to them.
+
+A file from an origin gets its license's header, such as `// Released under the Apache License 2.0.`, with its copyright lines; comments after the header, such as a note on where the file was ported from and how it was changed, are kept. Its authors are not listed in `license.md`, and commits that change only such files do not count toward it.
+
+`license:update` writes `license-<origin>.md` at the repository root, for all the origin's files, and in each package directory that holds some of them, for those, with paths relative to it. Each holds the license's title as its heading, with its version, such as `Version 2.0, January 2004`, the copyright lines of the files it covers, the license's terms, and the list of the files. It ends with a comment after which the update keeps whatever follows, so notices the license requires, such as the Apache License's statement of the changes made to the files, can be written below it. `license.md` ends with a comment naming the root license files when there are any. GitHub's license detection ignores comments, and what follows the Apache License's "END OF TERMS AND CONDITIONS", so it detects `license.md` as MIT and each `license-<origin>.md` as its license, and lists both licenses on the repository's page. The update refuses to replace a `license-<origin>.md` that it did not write, and fails on one it wrote whose origin no longer has files there, so that it is removed.
+
+Each package that declares a `license`, or inherits its workspace's, must declare every license bake-license knows among those its files are released under, joined by `AND`, such as `license = "MIT AND Apache-2.0"`; a file belongs to the package whose directory is nearest above it. Licenses bake-license does not know, such as `CC-BY-4.0` for a package's sounds, are left alone, and an expression with `OR` or `WITH` is refused, since each file has one license. Add each `license-<origin>.md` to the package's `include`, if it has one, so that the published package holds it; the check does not read `include`.
 
 ## Releasing
 
