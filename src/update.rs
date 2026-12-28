@@ -22,7 +22,7 @@ use crate::UpdateSummary;
 
 /// Refresh `license.md` and each origin's `license-<origin>.md`, remove the README's License section, and rewrite tracked Rust source headers from the authorship of `root`: its Git history and the contributions recorded in `.contributors.toml`.
 ///
-/// Nothing is written when a package's `license` does not match its files' licenses, or a license file cannot be written.
+/// Nothing is written when a package's `license` does not match its files' licenses, or an origin's license file was not written by `license:update`, or is left where its origin has no files.
 pub fn update(root: &Path) -> Result<UpdateSummary> {
     update_with(root, &mut FileOperations)
 }
@@ -80,11 +80,6 @@ trait UpdateOperations {
         Ok(fs::read_to_string(path)?)
     }
 
-    /// Read a file that may not exist.
-    fn read_existing(&mut self, path: &Path) -> Result<Option<String>> {
-        read_existing(path)
-    }
-
     fn replace_if_changed(&mut self, path: &Path, contents: &str) -> Result<bool> {
         replace_if_changed(path, contents)
     }
@@ -119,14 +114,31 @@ fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<Up
     let contributors = operations.contributors(root)?;
     let licensing = Licensing::new(&contributors);
     let tracked = operations.tracked_files(root)?;
+    // bake-license leaves out the files under `vendor`, `target` and `.git`, so it could neither write their headers nor check their packages.
+    if let Some(path) = licensing
+        .origin_files()
+        .into_iter()
+        .find(|path| !tracked.contains(path))
+    {
+        return Err(Error::new(format!(
+            ".contributors.toml: {path:?} comes from an origin, but bake-license leaves out files under `vendor`, `target` and `.git`; record only the project's own files"
+        )));
+    }
 
+    // A manifest that is not UTF-8, like one that is not TOML, is no package Cargo can build, such as a test fixture, so it is left out rather than failing the update.
     let mut manifests = BTreeMap::new();
     for path in tracked
         .iter()
         .filter(|path| path.rsplit('/').next() == Some("Cargo.toml"))
     {
-        if let Some(contents) = operations.read_existing(&root.join(path))? {
-            manifests.insert(path.clone(), contents);
+        match fs::read(root.join(path)) {
+            Ok(contents) => {
+                if let Ok(contents) = String::from_utf8(contents) {
+                    manifests.insert(path.clone(), contents);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::new(format!("{path}: {error}"))),
         }
     }
     let packages = packages::packages(&manifests);
@@ -135,7 +147,7 @@ fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<Up
         .map_err(Error::new)?;
 
     let documents = licensing.documents(&packages);
-    check_stale_documents(root, operations, &tracked, &packages, &documents)?;
+    check_stale_documents(root, &tracked, &documents)?;
 
     // Each file's Git history, found once, for its own header and for the license files that cover it.
     let mut copyrights = FileCopyrights {
@@ -143,11 +155,10 @@ fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<Up
         found: HashMap::new(),
     };
 
-    // Render every license file before writing any, so that one that cannot be written leaves the repository as it was.
+    // Render every license file before writing any, so that one that `license:update` did not write leaves the repository as it was.
     let mut rendered = Vec::new();
     for document in &documents {
-        let path = root.join(&document.path);
-        let existing = operations.read_existing(&path)?;
+        let existing = read_existing(root, &document.path)?;
         // The Git history of the files it covers, and the contributions of its origin that name them; contributions without an origin are MIT work, which `license.md` lists.
         let mut covered = Vec::new();
         for file in &document.files {
@@ -166,7 +177,7 @@ fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<Up
         let contents = document
             .render(&authorship::merge(&covered), existing.as_deref())
             .map_err(Error::new)?;
-        rendered.push((path, contents));
+        rendered.push((root.join(&document.path), contents));
     }
 
     let repository_copyrights =
@@ -255,14 +266,12 @@ impl FileCopyrights<'_> {
     }
 }
 
-/// Fail on a license file that `license:update` wrote for an origin that no longer has files there, so that it is removed rather than left describing files it no longer covers.
+/// Fail on a license file that `license:update` wrote for an origin that no longer has files where it is, so that it is removed rather than left describing files it no longer covers, such as one left in a directory that is no longer a package.
 ///
-/// Only tracked `license-<origin>.md` files at the root or in a package directory, holding the marker that ends what `license:update` writes, are its own; others, such as a hand-written license for a package's fonts, are left alone.
+/// Only tracked `license-<origin>.md` files that hold the marker that ends what `license:update` writes are its own; others, such as a hand-written license for a package's fonts, are left alone. One that is not UTF-8 is not its own either, since it writes UTF-8.
 fn check_stale_documents(
     root: &Path,
-    operations: &mut impl UpdateOperations,
     tracked: &[String],
-    packages: &[packages::Package],
     documents: &[licensing::Document],
 ) -> Result<()> {
     let expected: BTreeSet<&str> = documents
@@ -273,25 +282,17 @@ fn check_stale_documents(
         let Some(origin) = licensing::document_origin(path) else {
             continue;
         };
-        let directory = packages::directory(path);
-        let in_package = directory.is_empty()
-            || packages
-                .iter()
-                .any(|package| package.directory == directory);
-        if !in_package || expected.contains(path.as_str()) {
+        if expected.contains(path.as_str()) {
             continue;
         }
-        if operations
-            .read_existing(&root.join(path))?
-            .is_some_and(|contents| contents.contains(licensing::MARKER))
-        {
-            let place = if directory.is_empty() {
-                "the repository".to_owned()
-            } else {
-                directory.to_owned()
-            };
+        let contents = match fs::read(root.join(path)) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(Error::new(format!("{path}: {error}"))),
+        };
+        if String::from_utf8(contents).is_ok_and(|contents| contents.contains(licensing::MARKER)) {
             return Err(Error::new(format!(
-                "{path} is the license file of origin `{origin}`, but `.contributors.toml` attributes no file in {place} to it; remove it, or record the files there that come from `{origin}`"
+                "{path} is the license file of origin `{origin}`, but `.contributors.toml` attributes no file there to it; remove it, or record the files there that come from `{origin}`"
             )));
         }
     }
@@ -302,15 +303,7 @@ fn check_stale_documents(
 ///
 /// The `pointer`, when other license files exist, ends it, as an HTML comment, which GitHub's license detection ignores.
 fn license_document(copyrights: &[Copyright], pointer: Option<&str>) -> String {
-    let mut output = format!("{}\n\n", licenses::MIT.title);
-    for copyright in copyrights {
-        output.push_str(&copyright.statement());
-        output.push_str("  \n");
-    }
-    if !copyrights.is_empty() {
-        output.push('\n');
-    }
-    output.push_str(licenses::MIT.text);
+    let mut output = licensing::license_text(&licenses::MIT, copyrights);
     if let Some(pointer) = pointer {
         output.push('\n');
         output.push_str(pointer);
@@ -319,12 +312,12 @@ fn license_document(copyrights: &[Copyright], pointer: Option<&str>) -> String {
     normalize_markdown(&output).expect("the license document is valid Markdown")
 }
 
-/// Read a file, or `None` when it does not exist.
-fn read_existing(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
+/// Read a file by its path relative to `root`, or `None` when it does not exist.
+fn read_existing(root: &Path, path: &str) -> Result<Option<String>> {
+    match fs::read_to_string(root.join(path)) {
         Ok(contents) => Ok(Some(contents)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(Error::new(format!("{}: {error}", path.display()))),
+        Err(error) => Err(Error::new(format!("{path}: {error}"))),
     }
 }
 
@@ -1284,10 +1277,10 @@ mod tests {
         let error = check(repository.root()).unwrap_err().to_string();
         assert_eq!(
             error,
-            "crates/suite/license-upstream.md is the license file of origin `upstream`, but `.contributors.toml` attributes no file in crates/suite to it; remove it, or record the files there that come from `upstream`"
+            "crates/suite/license-upstream.md is the license file of origin `upstream`, but `.contributors.toml` attributes no file there to it; remove it, or record the files there that come from `upstream`"
         );
 
-        // A hand-written file of the same form is not bake-license's, and neither is one outside a package directory.
+        // A hand-written file of the same form is not bake-license's, nor is one that is not UTF-8.
         fs::write(
             repository.root().join("crates/suite/license-upstream.md"),
             "# Fonts\n",
@@ -1295,13 +1288,41 @@ mod tests {
         .unwrap();
         repository.write(
             "docs/license-upstream.md",
-            format!("{}\n", licensing::MARKER),
+            [b"\xff\n".as_slice(), licensing::MARKER.as_bytes()].concat(),
         );
         repository.commit(
             "Alice",
             "alice@example.com",
             "2024-04-02T03:04:05+00:00",
             "Replace the suite's license file",
+        );
+        assert!(check(repository.root()).is_ok());
+
+        // One that bake-license wrote is stale wherever it is, such as in a directory that is no longer a package.
+        repository.write(
+            "docs/license-upstream.md",
+            format!("# Apache License\n\n{}\n", licensing::MARKER),
+        );
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2024-04-03T03:04:05+00:00",
+            "Leave a license file behind",
+        );
+        let error = check(repository.root()).unwrap_err().to_string();
+        assert!(
+            error.starts_with("docs/license-upstream.md is the license file of origin `upstream`"),
+            "{error}"
+        );
+        // Deleted, it is no longer there to describe anything, even before the deletion is committed.
+        fs::remove_file(repository.root().join("docs/license-upstream.md")).unwrap();
+        assert!(check(repository.root()).is_ok());
+        assert_success(&repository.git(&["rm", "--quiet", "docs/license-upstream.md"]));
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2024-04-04T03:04:05+00:00",
+            "Remove it",
         );
         assert!(check(repository.root()).is_ok());
 
@@ -1320,13 +1341,80 @@ mod tests {
         );
         let error = check(repository.root()).unwrap_err().to_string();
         assert!(
-            error.starts_with("license-upstream.md is the license file of origin `upstream`, but `.contributors.toml` attributes no file in the repository to it"),
+            error.starts_with("license-upstream.md is the license file of origin `upstream`, but `.contributors.toml` attributes no file there to it"),
             "{error}"
         );
     }
 
     #[test]
+    fn lists_a_generated_origin_file_without_writing_its_header() {
+        let repository = ported_repository();
+        let generated = "// @generated by `scripts/cases.py` from its table; do not edit.\n\npub const CASES: &[&str] = &[];\n";
+        repository.write("crates/suite/src/list.rs", generated);
+        repository.write(
+            ".contributors.toml",
+            fs::read_to_string(repository.root().join(".contributors.toml"))
+                .unwrap()
+                .replace(
+                    "\"crates/suite/data/cases.json\"",
+                    "\"crates/suite/data/cases.json\", \"crates/suite/src/list.rs\"",
+                ),
+        );
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2024-02-02T03:04:05+00:00",
+            "Generate the list",
+        );
+        update(repository.root()).unwrap();
+        let read = |path: &str| fs::read_to_string(repository.root().join(path)).unwrap();
+        assert_eq!(read("crates/suite/src/list.rs"), generated);
+        assert!(
+            read("crates/suite/license-upstream.md")
+                .contains("- `src/list.rs`\n- `src/ported.rs`\n"),
+            "{}",
+            read("crates/suite/license-upstream.md")
+        );
+        assert!(check(repository.root()).is_ok());
+    }
+
+    #[test]
+    fn refuses_an_origin_file_that_bake_license_leaves_out() {
+        let repository = ported_repository();
+        repository.write("vendor/upstream/a.rs", "pub fn a() {}\n");
+        repository.write(
+            ".contributors.toml",
+            "[[contribution]]\npath = \"vendor/upstream/a.rs\"\norigin = \"upstream\"\nlicense = \"Apache-2.0\"\ntime = 2011-05-01\nauthor = { name = \"Upstream GmbH\" }\n",
+        );
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2024-02-02T03:04:05+00:00",
+            "Vendor the upstream",
+        );
+        assert_eq!(
+            check(repository.root()).unwrap_err().to_string(),
+            ".contributors.toml: \"vendor/upstream/a.rs\" comes from an origin, but bake-license leaves out files under `vendor`, `target` and `.git`; record only the project's own files"
+        );
+        assert!(!repository.root().join("license-upstream.md").exists());
+    }
+
+    #[test]
     fn reports_unreadable_manifests_and_license_files() {
+        // A manifest that is not UTF-8 is no package, like one that is not TOML.
+        let repository = ported_repository();
+        repository.write(
+            "tests/fixtures/bad/Cargo.toml",
+            b"[package]\nlicense = \"\xff\"\n".as_slice(),
+        );
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2024-02-02T03:04:05+00:00",
+            "Add a fixture",
+        );
+        update(repository.root()).unwrap();
+
         let repository = ported_repository();
         fs::remove_file(repository.root().join("crates/suite/Cargo.toml")).unwrap();
         fs::create_dir(repository.root().join("crates/suite/Cargo.toml")).unwrap();

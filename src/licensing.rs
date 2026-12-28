@@ -104,6 +104,21 @@ impl Licensing {
             };
             let identifiers = packages::identifiers(expression)
                 .map_err(|error| format!("{}: {error}", package.manifest))?;
+            // An identifier it would ignore that is a known one in another case, or with `+`, `-or-later`'s old form, is a mistake rather than another license.
+            if let Some((identifier, known)) = identifiers.iter().find_map(|identifier| {
+                let known = licenses::LICENSES.iter().find(|license| {
+                    license.identifier != *identifier
+                        && license
+                            .identifier
+                            .eq_ignore_ascii_case(identifier.trim_end_matches('+'))
+                })?;
+                Some((identifier, known.identifier))
+            }) {
+                return Err(format!(
+                    "{}: `license` names {identifier:?}, which is not an SPDX identifier; write `{known}`",
+                    package.manifest
+                ));
+            }
             let declared: BTreeSet<&str> = identifiers
                 .iter()
                 .copied()
@@ -125,8 +140,15 @@ impl Licensing {
                         .filter(|identifier| licenses::find(identifier).is_none()),
                 )
                 .collect();
+            let (declaration, place) = match &package.inherited_from {
+                Some(workspace) => (
+                    format!("the `license` it inherits from {workspace}'s `[workspace.package]`"),
+                    format!(" in {workspace}, or give the package its own"),
+                ),
+                None => ("its `license`".to_owned(), String::new()),
+            };
             return Err(format!(
-                "{}: the package's files are released under {}, but its `license` is {expression:?}; set `license = {:?}`",
+                "{}: the package's files are released under {}, but {declaration} is {expression:?}; set `license = {:?}`{place}",
                 package.manifest,
                 list(
                     &actual
@@ -177,7 +199,7 @@ impl Document {
 
     /// The file's contents: the license's heading, the copyright lines of the files it covers, its full text, and the list of the files, relative to its directory, then whatever follows the marker in the `existing` file.
     ///
-    /// The heading is the license's name, as GitHub's license detection, licensee, needs it to be. The generated part is written as `base_markdown::normalize_markdown` writes it.
+    /// The heading is the license's title, as GitHub's license detection, licensee, needs it to be. The generated part is written as `base_markdown::normalize_markdown` writes it.
     pub(crate) fn render(
         &self,
         copyrights: &[Copyright],
@@ -195,21 +217,7 @@ impl Document {
                 }
             },
         };
-        let mut output = format!("{}\n\n", self.license.title);
-        for copyright in copyrights {
-            output.push_str(&copyright.statement());
-            output.push_str("  \n");
-        }
-        if !copyrights.is_empty() {
-            output.push('\n');
-        }
-        if self.license.preformatted {
-            output.push_str("```text\n");
-            output.push_str(self.license.text);
-            output.push_str("```\n");
-        } else {
-            output.push_str(self.license.text);
-        }
+        let mut output = license_text(self.license, copyrights);
         output.push_str(&format!(
             "\n## Files\n\nThe license above applies to these files, which come from `{}`:\n\n",
             self.origin
@@ -230,6 +238,26 @@ impl Document {
         output.push_str(if kept.is_empty() { "\n" } else { kept });
         Ok(output)
     }
+}
+
+/// The start of a license file, before `base_markdown::normalize_markdown` writes it: the license's title, the copyright lines, one per line, and its text, in a code block when it is preformatted.
+pub(crate) fn license_text(license: &License, copyrights: &[Copyright]) -> String {
+    let mut output = format!("{}\n\n", license.title);
+    for copyright in copyrights {
+        output.push_str(&copyright.statement());
+        output.push_str("  \n");
+    }
+    if !copyrights.is_empty() {
+        output.push('\n');
+    }
+    if license.preformatted {
+        output.push_str("```text\n");
+        output.push_str(license.text);
+        output.push_str("```\n");
+    } else {
+        output.push_str(license.text);
+    }
+    output
 }
 
 /// The license file of an origin's files: `license-<origin>.md`, which licensee reads as a license file.
@@ -311,6 +339,7 @@ mod tests {
                 format!("{directory}/Cargo.toml")
             },
             license: license.map(str::to_owned),
+            inherited_from: None,
         }
     }
 
@@ -405,6 +434,19 @@ mod tests {
         assert_eq!(
             documents[1].render(&copyrights, Some(&updated)).unwrap(),
             updated
+        );
+        // The first marker ends the generated part, so a second one, quoted below it, is kept with the rest, and a marker without a line ending after it is kept too.
+        let quoted = format!("{rendered}\nThe comment above reads:\n\n{MARKER}\n");
+        assert_eq!(
+            documents[1].render(&copyrights, Some(&quoted)).unwrap(),
+            quoted
+        );
+        let unterminated = rendered.trim_end_matches('\n');
+        assert_eq!(
+            documents[1]
+                .render(&copyrights, Some(unterminated))
+                .unwrap(),
+            rendered
         );
 
         // A file without copyright lines goes straight to the text, and the root file lists paths from the root.
@@ -568,6 +610,35 @@ mod tests {
         assert_eq!(
             check(&[package("", Some("MIT OR Apache-2.0"))]).unwrap_err(),
             "Cargo.toml: bake-license gives each file one license, so it checks only licenses joined by `AND`, but `license` is \"MIT OR Apache-2.0\""
+        );
+        // A known license in another case, or with `+`, is a mistake, not another license to ignore.
+        for (identifier, known) in [
+            ("mit", "MIT"),
+            ("Apache-2.0+", "Apache-2.0"),
+            ("APACHE-2.0", "Apache-2.0"),
+        ] {
+            assert_eq!(
+                check(&[package(
+                    "",
+                    Some(&format!("MIT AND Apache-2.0 AND {identifier}"))
+                )])
+                .unwrap_err(),
+                format!(
+                    "Cargo.toml: `license` names {identifier:?}, which is not an SPDX identifier; write `{known}`"
+                )
+            );
+        }
+        // An inherited license is fixed in its workspace.
+        assert_eq!(
+            check(&[
+                package("", Some("MIT AND Apache-2.0")),
+                Package {
+                    inherited_from: Some("Cargo.toml".to_owned()),
+                    ..package("crates/suite", Some("MIT"))
+                }
+            ])
+            .unwrap_err(),
+            "crates/suite/Cargo.toml: the package's files are released under `MIT` and `Apache-2.0`, but the `license` it inherits from Cargo.toml's `[workspace.package]` is \"MIT\"; set `license = \"MIT AND Apache-2.0\"` in Cargo.toml, or give the package its own"
         );
     }
 }

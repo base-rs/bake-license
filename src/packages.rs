@@ -15,6 +15,8 @@ pub(crate) struct Package {
     pub(crate) manifest: String,
     /// The SPDX expression of the manifest's `license` field, or of its workspace's when it inherits it with `license.workspace = true`; `None` when it gives no license, or uses only `license-file`.
     pub(crate) license: Option<String>,
+    /// The workspace manifest whose `[workspace.package]` license the package inherits, if it inherits one.
+    pub(crate) inherited_from: Option<String>,
 }
 
 /// The packages among the tracked files, given each tracked manifest's contents, in the order of their directories.
@@ -30,15 +32,21 @@ pub(crate) fn packages(manifests: &BTreeMap<String, String>) -> Vec<Package> {
         .filter_map(|(manifest, document)| {
             let package = document.get("package")?.as_table_like()?;
             let directory = directory(manifest).to_owned();
-            let license = match package.get("license") {
-                Some(item) if is_inherited(item) => workspace_license(&documents, &directory),
-                Some(item) => item.as_str().map(str::to_owned),
-                None => None,
+            let (license, inherited_from) = match package.get("license") {
+                Some(item) if is_inherited(item) => {
+                    match workspace_license(&documents, &directory) {
+                        Some((workspace, license)) => (Some(license), Some(workspace)),
+                        None => (None, None),
+                    }
+                }
+                Some(item) => (item.as_str().map(str::to_owned), None),
+                None => (None, None),
             };
             Some(Package {
                 directory,
                 manifest: (*manifest).to_owned(),
                 license,
+                inherited_from,
             })
         })
         .collect();
@@ -83,8 +91,11 @@ fn is_inherited(item: &Item) -> bool {
         == Some(true)
 }
 
-/// The `[workspace.package]` license of the nearest manifest at or above `directory` with a `[workspace]` table, as Cargo finds a package's workspace without an explicit `package.workspace`.
-fn workspace_license(documents: &BTreeMap<&str, DocumentMut>, directory: &str) -> Option<String> {
+/// The nearest manifest at or above `directory` with a `[workspace]` table, as Cargo finds a package's workspace without an explicit `package.workspace`, and its `[workspace.package]` license, if it has one.
+fn workspace_license(
+    documents: &BTreeMap<&str, DocumentMut>,
+    directory: &str,
+) -> Option<(String, String)> {
     let mut directory = directory;
     loop {
         let manifest = if directory.is_empty() {
@@ -100,7 +111,7 @@ fn workspace_license(documents: &BTreeMap<&str, DocumentMut>, directory: &str) -
                 .get("package")
                 .and_then(|package| package.get("license"))
                 .and_then(Item::as_str)
-                .map(str::to_owned);
+                .map(|license| (manifest, license.to_owned()));
         }
         if directory.is_empty() {
             return None;
@@ -159,6 +170,14 @@ mod tests {
             directory: directory.to_owned(),
             manifest: manifest.to_owned(),
             license: license.map(str::to_owned),
+            inherited_from: None,
+        }
+    }
+
+    fn inheriting(directory: &str, workspace: &str, license: &str) -> Package {
+        Package {
+            inherited_from: Some(workspace.to_owned()),
+            ..package(directory, &format!("{directory}/Cargo.toml"), Some(license))
         }
     }
 
@@ -201,16 +220,8 @@ mod tests {
             found,
             [
                 package("", "Cargo.toml", Some("MIT")),
-                package(
-                    "crates/a",
-                    "crates/a/Cargo.toml",
-                    Some("MIT AND Apache-2.0")
-                ),
-                package(
-                    "crates/b",
-                    "crates/b/Cargo.toml",
-                    Some("MIT AND Apache-2.0")
-                ),
+                inheriting("crates/a", "Cargo.toml", "MIT AND Apache-2.0"),
+                inheriting("crates/b", "Cargo.toml", "MIT AND Apache-2.0"),
                 package("crates/c", "crates/c/Cargo.toml", None),
                 package("crates/d", "crates/d/Cargo.toml", None),
                 package("crates/e", "crates/e/Cargo.toml", None),
@@ -240,7 +251,7 @@ mod tests {
             found,
             [
                 package("a", "a/Cargo.toml", None),
-                package("b/c/d", "b/c/d/Cargo.toml", Some("Apache-2.0")),
+                inheriting("b/c/d", "b/Cargo.toml", "Apache-2.0"),
             ]
         );
     }
