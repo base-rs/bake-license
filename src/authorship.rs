@@ -34,14 +34,23 @@ impl Copyright {
         format!("Copyright, {years}, by {}{punctuation}", self.author)
     }
 
+    /// A contribution's copyright: its author in its year.
+    pub(crate) fn of(contribution: &Contribution) -> Self {
+        Self::new(
+            contribution.year(),
+            contribution.year(),
+            contribution.author(),
+        )
+    }
+
     pub(crate) fn source_comment(&self) -> String {
         format!("// {}", self.statement())
     }
 }
 
-/// The copyright of the repository's MIT files: its Git history, apart from commits that only change the `excluded` files, and every recorded contribution, apart from those that only name them.
+/// The copyright of the repository's MIT work: its Git history, apart from commits that only change the `excluded` files, and every recorded contribution without an origin.
 ///
-/// `excluded` are the files that come from another origin, under another license, so that their authors are not listed as holders of the MIT License's copyright for them.
+/// `excluded` are the files that come from another origin, under another license, whose authors are not holders of the MIT License's copyright for them; the origin's contributions are listed in its own license file. A contribution without an origin is MIT work, even in such a file, such as MIT code ported into it from a third project, so it is listed here, with the MIT License's permission notice, which its license requires copies to keep.
 pub(crate) fn repository(
     root: &Path,
     contributors: &Contributors,
@@ -49,8 +58,7 @@ pub(crate) fn repository(
 ) -> Result<Vec<Copyright>> {
     let mut years = collect_with_git(root, None, excluded, "git")?;
     for contribution in contributors.repository() {
-        let mut paths = contribution.paths().peekable();
-        if paths.peek().is_none() || paths.any(|path| !excluded.contains(&path)) {
+        if contribution.origin().is_none() {
             years.add(contribution.author(), contribution.year());
         }
     }
@@ -617,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn leaves_out_commits_and_contributions_on_excluded_files_only() {
+    fn leaves_out_origins_contributions_and_commits_on_excluded_files_only() {
         let repository = GitRepository::new();
         repository.write("src/lib.rs", "pub fn lib() {}\n");
         repository.write("src/ported[1].rs", "pub fn ported() {}\n");
@@ -669,12 +677,12 @@ mod tests {
                 "Copyright, 2022, by Carol.",
             ]
         );
+        // An origin's contributions never count, even where no file is excluded.
         assert_eq!(
             statements(
                 super::repository(repository.root(), &contributors, &BTreeSet::new()).unwrap()
             ),
             [
-                "Copyright, 2010, by Upstream.",
                 "Copyright, 2011, by Both.",
                 "Copyright, 2012, by Everywhere.",
                 "Copyright, 2020, by Alice.",

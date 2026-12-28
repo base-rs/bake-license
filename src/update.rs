@@ -137,10 +137,9 @@ fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<Up
     let documents = licensing.documents(&packages);
     check_stale_documents(root, operations, &tracked, &packages, &documents)?;
 
-    // Each file's copyright, found once, for its own header and for the license files that cover it.
+    // Each file's Git history, found once, for its own header and for the license files that cover it.
     let mut copyrights = FileCopyrights {
         root,
-        contributors: &contributors,
         found: HashMap::new(),
     };
 
@@ -149,9 +148,20 @@ fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<Up
     for document in &documents {
         let path = root.join(&document.path);
         let existing = operations.read_existing(&path)?;
+        // The Git history of the files it covers, and the contributions of its origin that name them; contributions without an origin are MIT work, which `license.md` lists.
         let mut covered = Vec::new();
         for file in &document.files {
-            covered.extend(copyrights.get(operations, file)?);
+            covered.extend(copyrights.history(operations, file)?);
+            covered.extend(
+                contributors
+                    .file(Path::new(file))
+                    .filter(|contribution| {
+                        contribution
+                            .origin()
+                            .is_some_and(|origin| origin.name == document.origin)
+                    })
+                    .map(Copyright::of),
+            );
         }
         let contents = document
             .render(&authorship::merge(&covered), existing.as_deref())
@@ -193,7 +203,13 @@ fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<Up
             continue;
         }
 
-        let file_copyrights = copyrights.get(operations, &relative_path)?;
+        let mut file_copyrights = copyrights.history(operations, &relative_path)?;
+        file_copyrights.extend(
+            contributors
+                .file(Path::new(&relative_path))
+                .map(Copyright::of),
+        );
+        let file_copyrights = authorship::merge(&file_copyrights);
         if file_copyrights.is_empty() {
             continue;
         }
@@ -218,15 +234,14 @@ fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<Up
     Ok(summary)
 }
 
-/// Each file's copyright, found once, since a file an origin's license files cover is listed at the root and in its package, and its Rust header needs it too.
+/// Each file's Git history, found once, since a file an origin's license files cover is listed at the root and in its package, and its Rust header needs it too.
 struct FileCopyrights<'a> {
     root: &'a Path,
-    contributors: &'a Contributors,
     found: HashMap<String, Vec<Copyright>>,
 }
 
 impl FileCopyrights<'_> {
-    fn get(
+    fn history(
         &mut self,
         operations: &mut impl UpdateOperations,
         path: &str,
@@ -234,7 +249,7 @@ impl FileCopyrights<'_> {
         if let Some(copyrights) = self.found.get(path) {
             return Ok(copyrights.clone());
         }
-        let copyrights = operations.file(self.root, Path::new(path), self.contributors)?;
+        let copyrights = operations.file(self.root, Path::new(path), &Contributors::default())?;
         self.found.insert(path.to_owned(), copyrights.clone());
         Ok(copyrights)
     }
@@ -1383,5 +1398,38 @@ mod tests {
         let repository = ported_repository();
         let error = update_with(repository.root(), &mut FailingDocument).unwrap_err();
         assert_eq!(error.to_string(), "injected document failure");
+    }
+
+    #[test]
+    fn lists_mit_work_in_an_origins_file_in_license_md_and_its_header_only() {
+        let repository = ported_repository();
+        // MIT code from a third project, ported into a file from the origin, and an earlier contribution of the origin.
+        let contributions = fs::read_to_string(repository.root().join(".contributors.toml"))
+            .unwrap()
+            + "\n[[contribution]]\npath = \"crates/suite/src/ported.rs\"\ntime = 2013-06-08\nauthor = { name = \"Third GmbH\" }\n"
+            + "\n[[contribution]]\npath = \"crates/suite/src/ported.rs\"\norigin = \"upstream\"\nlicense = \"Apache-2.0\"\ntime = 2009-01-01\nauthor = { name = \"Upstream GmbH\" }\n";
+        repository.write(".contributors.toml", contributions);
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2024-01-03T03:04:05+00:00",
+            "Record the third project",
+        );
+        update(repository.root()).unwrap();
+        let read = |path: &str| fs::read_to_string(repository.root().join(path)).unwrap();
+
+        assert!(
+            read("license.md").starts_with("# MIT License\n\nCopyright, 2013, by Third GmbH.\\\nCopyright, 2024, by Alice.\\\nCopyright, 2025, by Bob.\n\n"),
+            "{}",
+            read("license.md")
+        );
+        assert!(
+            read("crates/suite/license-upstream.md").contains("\n\nCopyright, 2009-2011, by Upstream GmbH.\\\nCopyright, 2024, by Alice.\n\n```text\n"),
+            "{}",
+            read("crates/suite/license-upstream.md")
+        );
+        assert!(read("crates/suite/src/ported.rs").starts_with(
+            "// Released under the Apache License 2.0.\n// Copyright, 2009-2011, by Upstream GmbH.\n// Copyright, 2013, by Third GmbH.\n// Copyright, 2024, by Alice.\n\n"
+        ));
     }
 }

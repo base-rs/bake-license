@@ -146,7 +146,8 @@ impl Licensing {
 pub(crate) struct Document {
     /// The file's path, relative to the repository root.
     pub(crate) path: String,
-    origin: String,
+    /// The origin whose files it lists.
+    pub(crate) origin: String,
     license: &'static License,
     directory: String,
     /// The files it covers, relative to the repository root.
