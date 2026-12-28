@@ -561,6 +561,23 @@ mod tests {
     }
 
     #[test]
+    fn normalization_keeps_the_pointer_to_other_license_files_unchanged() {
+        for pointer in [
+            "<!-- Some files are released under other licenses, which license-autobahn.md lists. -->",
+            "<!-- Some files are released under other licenses, which license-a-b.md, license-c.md and license-d2.md list. -->",
+        ] {
+            for copyrights in [Vec::new(), vec![Copyright::new(2026, 2026, "Alice")]] {
+                let document = license_document(&copyrights, Some(pointer));
+                assert!(
+                    document.ends_with(&format!("SOFTWARE.\n\n{pointer}\n")),
+                    "{document}"
+                );
+                assert_eq!(normalize_markdown(&document).unwrap(), document);
+            }
+        }
+    }
+
+    #[test]
     fn renders_license_documents_that_normalization_leaves_unchanged() {
         for copyrights in [
             Vec::new(),
