@@ -1,11 +1,25 @@
 # Releases
 
-## Unreleased
+## v0.3.0
+
+**Breaking changes**
+
+- `license:update` and `license:check` now check each package's Cargo `license`, or the one it inherits from `[workspace.package]`, against its files: the licenses bake-license knows among those files must be the ones it declares, joined by `AND`, so a package that declares Apache-2.0 without recording which files come from an origin fails, naming the manifest and the expression to use, as does an expression with `OR`, `WITH`, `/`, parentheses or `+`, and a known identifier in another case, such as `mit`. Identifiers bake-license does not know, such as `CC-BY-4.0` for assets, are ignored. ([#59](https://github.com/base-rs/bake-license/pull/59))
+- `license:update` and `license:check` fail on a tracked `license-<origin>.md` holding the marker comment that no current origin's files explain, so that a stale generated license file is removed rather than left describing files it no longer covers. ([#59](https://github.com/base-rs/bake-license/pull/59))
+
+**Changes**
 
 - Release a file under another license than the MIT License when the `.contributors.toml` contribution that brought it in gives its `origin` and `license`, the SPDX identifier `Apache-2.0`. Its Rust header names that license, such as `// Released under the Apache License 2.0.`, and `license:update` writes `license-<origin>.md` at the repository root and in each package directory with some of its files: the license's title and version, the copyright lines of the files' Git authors and of the origin's contributions, its terms and their list, followed by notices written by hand after the comment that ends it, which the update keeps. `license.md` lists contributions without an origin, which are MIT work, even in an origin's file, but not the origin's contributions, nor commits that change only its files, by the names they had then, back to the commit that added or copied each, and ends with a comment naming the other license files, which GitHub's license detection ignores, so it still detects `license.md` as MIT and each `license-<origin>.md` as its license.
 - Accept `paths`, an array of tracked files, in a contribution, in place of `path`, so that one contribution can cover several files.
 - Check that each package's `license`, or its workspace's, names exactly the licenses bake-license knows among those its files are released under, joined by `AND`; `license:update` and `license:check` fail, naming the manifest and the expression to use, when it does not, and refuse `OR` and `WITH`, `+`, and a known license in another case, such as `mit`. Identifiers bake-license does not know, such as `CC-BY-4.0`, are left alone. Every tracked manifest with a `[package]` table is checked, including test fixtures, but not one that is not valid UTF-8 or TOML.
 - Accept any `bake` from 0.20, without an upper bound, so that a task package and the task libraries it links keep resolving to one `bake` when a new major version is released, rather than registering tasks with two.
+- Release files from another origin under its own license, with a license file per origin. ([#59](https://github.com/base-rs/bake-license/pull/59))
+- Publish each release when its pull request merges, using Bake Cargo 0.15.0. ([#58](https://github.com/base-rs/bake-license/pull/58))
+- Update bake to 0.30 and bake-cargo to 0.14. ([#57](https://github.com/base-rs/bake-license/pull/57))
+- Update the task tooling to bake 0.25, bake-cargo 0.13.1, and base-project 0.1.16. ([#56](https://github.com/base-rs/bake-license/pull/56))
+- Run tasks with bake::main(), which reports errors through base-console. ([#55](https://github.com/base-rs/bake-license/pull/55))
+- Accept any `bake` from 0.20, without an upper bound. ([#54](https://github.com/base-rs/bake-license/pull/54))
+- Test that a temporary license file that cannot be persisted is reported. ([#53](https://github.com/base-rs/bake-license/pull/53))
 
 ## v0.2.11
 
