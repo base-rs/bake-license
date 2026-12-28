@@ -159,8 +159,7 @@ fn collect_with_git(
     skipped: &HashSet<String>,
     executable: &str,
 ) -> Result<Years> {
-    let mut ignored = ignored_revisions(root)?;
-    ignored.extend(skipped.iter().cloned());
+    let ignored = ignored_revisions(root)?;
     let mut command = git_command(root, executable);
     command.args(["log", "--format=%H%x00%aN%x00%aI"]);
     if path.is_some() {
@@ -173,7 +172,7 @@ fn collect_with_git(
     let output = command.output()?;
     ensure_success(&output.status, &output.stderr, "git log")?;
 
-    Ok(parse_git_log(&output.stdout, &ignored))
+    Ok(parse_git_log(&output.stdout, &ignored, skipped))
 }
 
 /// Each author's first and last year of contribution.
@@ -202,7 +201,8 @@ impl Years {
     }
 }
 
-fn parse_git_log(output: &[u8], ignored: &HashSet<String>) -> Years {
+/// The years of each author of the commits in `git log` output, apart from bots, the `ignored` revisions, which may be abbreviated, as `.git-blame-ignore-revs` may write them, and the `skipped` ones, by their full hashes.
+fn parse_git_log(output: &[u8], ignored: &HashSet<String>, skipped: &HashSet<String>) -> Years {
     let output = String::from_utf8_lossy(output);
     let mut years = Years::default();
 
@@ -216,9 +216,10 @@ fn parse_git_log(output: &[u8], ignored: &HashSet<String>) -> Years {
             continue;
         };
 
-        if ignored
-            .iter()
-            .any(|ignored_revision| revision.starts_with(ignored_revision))
+        if skipped.contains(revision)
+            || ignored
+                .iter()
+                .any(|ignored_revision| revision.starts_with(ignored_revision))
             || author.ends_with("[bot]")
             || author.is_empty()
         {
@@ -244,33 +245,35 @@ struct Change {
 }
 
 /// The commits of `git log --name-status -z --format=%x01%H` output, each with its changes, in order. Paths are kept as bytes, so a name that is not UTF-8 matches only itself.
+///
+/// Each commit is a field holding `\x01` and its hash, then its changes: a status, after a line break for the first, then the path it came from, for a rename or copy, and its path, each in a field of its own. A merge lists none.
 fn commits_with_changes(output: &[u8]) -> Vec<(String, Vec<Change>)> {
-    output
-        .split(|byte| *byte == 1)
-        .filter(|record| !record.is_empty())
-        .map(|record| {
-            let mut fields = record
-                .split(|byte| *byte == 0)
-                .map(|field| field.strip_prefix(b"\n").unwrap_or(field))
-                .filter(|field| !field.is_empty());
-            let revision = String::from_utf8_lossy(fields.next().unwrap_or_default()).into_owned();
-            let mut changes = Vec::new();
-            while let Some(status) = fields.next() {
-                let from = matches!(status[0], b'R' | b'C')
-                    .then(|| fields.next().map(<[u8]>::to_vec))
-                    .flatten();
-                let Some(path) = fields.next() else {
-                    break;
-                };
-                changes.push(Change {
-                    status: status[0],
-                    path: path.to_vec(),
-                    from,
-                });
-            }
-            (revision, changes)
-        })
-        .collect()
+    let mut commits: Vec<(String, Vec<Change>)> = Vec::new();
+    let mut fields = output.split(|byte| *byte == 0);
+    while let Some(field) = fields.next() {
+        if let Some(revision) = field.strip_prefix(b"\x01") {
+            commits.push((String::from_utf8_lossy(revision).into_owned(), Vec::new()));
+            continue;
+        }
+        let status = field.strip_prefix(b"\n").unwrap_or(field);
+        let (Some(&status), Some((_, changes))) = (status.first(), commits.last_mut()) else {
+            continue;
+        };
+        let from = if matches!(status, b'R' | b'C') {
+            fields.next().map(<[u8]>::to_vec)
+        } else {
+            None
+        };
+        let Some(path) = fields.next().filter(|path| !path.is_empty()) else {
+            break;
+        };
+        changes.push(Change {
+            status,
+            path: path.to_vec(),
+            from,
+        });
+    }
+    commits
 }
 
 /// The commits that changed only the `excluded` files, by the names they had then, which `license.md` leaves out.
@@ -350,7 +353,10 @@ fn lineage_only_revisions(
     Ok(commits
         .into_iter()
         .filter(|(revision, changes)| {
-            let names = &lineage[revision];
+            // A commit it was not asked for, or one that lists no changes, such as a merge, is kept.
+            let Some(names) = lineage.get(revision) else {
+                return false;
+            };
             !changes.is_empty()
                 && changes.iter().all(|change| {
                     names.iter().any(|(name, deletion)| {
@@ -650,7 +656,8 @@ mod tests {
         );
         let ignored = HashSet::from(["ignored".to_owned()]);
 
-        let copyrights = parse_git_log(output.as_bytes(), &ignored).into_copyrights();
+        let copyrights =
+            parse_git_log(output.as_bytes(), &ignored, &HashSet::new()).into_copyrights();
 
         assert_eq!(copyrights.len(), 1);
         assert_eq!(copyrights[0].statement(), "Copyright, 2022, by Dana.");
@@ -935,39 +942,50 @@ mod tests {
 
     #[test]
     fn reads_commits_and_their_changes() {
+        let change = |status, path: &[u8], from: Option<&[u8]>| Change {
+            status,
+            path: path.to_vec(),
+            from: from.map(<[u8]>::to_vec),
+        };
+        // Changes before any commit, and one cut short, are left out; a path may start with a line break or hold `\x01`, since only a status follows the line break after the hash.
         assert_eq!(
             commits_with_changes(
-                b"\x01abc\0\nR100\0a.rs\0b.rs\0M\0c\xff.rs\0\x01def\0\nA\0d.rs\0\x01ghi\0\nM\0"
+                b"M\0before.rs\0\x01abc\0\nR100\0a.rs\0b.rs\0M\0c\xff\x01.rs\0\x01merge\0\x01def\0\nA\0\nd.rs\0\x01ghi\0\nM\0"
             ),
             [
                 (
                     "abc".to_owned(),
                     vec![
-                        Change {
-                            status: b'R',
-                            path: b"b.rs".to_vec(),
-                            from: Some(b"a.rs".to_vec())
-                        },
-                        Change {
-                            status: b'M',
-                            path: b"c\xff.rs".to_vec(),
-                            from: None
-                        },
+                        change(b'R', b"b.rs", Some(b"a.rs")),
+                        change(b'M', b"c\xff\x01.rs", None),
                     ]
                 ),
-                (
-                    "def".to_owned(),
-                    vec![Change {
-                        status: b'A',
-                        path: b"d.rs".to_vec(),
-                        from: None
-                    }]
-                ),
-                // A change cut short is left out.
+                ("merge".to_owned(), Vec::new()),
+                ("def".to_owned(), vec![change(b'A', b"\nd.rs", None)]),
                 ("ghi".to_owned(), Vec::new()),
             ]
         );
         assert!(commits_with_changes(b"").is_empty());
+    }
+
+    #[test]
+    fn keeps_commits_git_names_differently_from_the_lineage() {
+        let repository = GitRepository::new();
+        repository.write("src/ported.rs", "pub fn ported() {}\n");
+        commit(
+            &repository,
+            "Porter",
+            "porter@example.com",
+            "2020-01-02T03:04:05+00:00",
+        );
+        // Git prints the full hash of a revision named otherwise, which is then not one of the lineage's.
+        let lineage =
+            Lineage::from([("HEAD".to_owned(), vec![(b"src/ported.rs".to_vec(), false)])]);
+        assert!(
+            lineage_only_revisions(repository.root(), &lineage, "git")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
