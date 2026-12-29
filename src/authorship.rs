@@ -57,7 +57,7 @@ pub(crate) fn repository(
     excluded: &BTreeSet<String>,
 ) -> Result<Vec<Copyright>> {
     let skipped = origin_only_revisions(root, excluded, "git")?;
-    let mut years = collect_with_git(root, None, &skipped, "git")?;
+    let mut years = collect_with_git(root, None, contributors.history_end(), &skipped, "git")?;
     for contribution in contributors.repository() {
         if contribution.origin().is_none() {
             years.add(contribution.author(), contribution.year());
@@ -78,7 +78,7 @@ pub(crate) fn merge<'a>(copyrights: impl IntoIterator<Item = &'a Copyright>) -> 
 
 /// A file's Git history, following renames; its header adds the recorded contributions naming it.
 pub(crate) fn history(root: &Path, path: &Path) -> Result<Vec<Copyright>> {
-    Ok(collect_with_git(root, Some(path), &HashSet::new(), "git")?.into_copyrights())
+    Ok(collect_with_git(root, Some(path), None, &HashSet::new(), "git")?.into_copyrights())
 }
 
 /// Whether `root` is a shallow clone, whose history, and so its authorship, is incomplete.
@@ -153,9 +153,11 @@ fn parse_rust_paths(output: &[u8]) -> Result<Vec<String>> {
     Ok(rust_paths)
 }
 
+/// The years of the authors of the commits on `path`, or on the whole repository, apart from `history_end` and its ancestors, the Git history imported from an origin, which `Contributors` has checked HEAD has.
 fn collect_with_git(
     root: &Path,
     path: Option<&Path>,
+    history_end: Option<&str>,
     skipped: &HashSet<String>,
     executable: &str,
 ) -> Result<Years> {
@@ -164,6 +166,9 @@ fn collect_with_git(
     command.args(["log", "--format=%H%x00%aN%x00%aI"]);
     if path.is_some() {
         command.arg("--follow");
+    }
+    if let Some(history_end) = history_end {
+        command.args(["HEAD", &format!("^{history_end}")]);
     }
     command
         .arg("--")
@@ -617,6 +622,7 @@ mod tests {
             collect_with_git(
                 directory.path(),
                 None,
+                None,
                 &HashSet::new(),
                 "missing-git-for-test"
             )
@@ -763,6 +769,95 @@ mod tests {
                 ["Cargo.toml", "data/a.json"]
             );
         }
+    }
+
+    #[test]
+    fn leaves_out_the_commits_of_an_origins_history() {
+        let repository = GitRepository::new();
+        repository.write("readme.md", "Upstream.\n");
+        repository.write("src/ported.rs", "pub fn ported() {}\n");
+        commit(
+            &repository,
+            "Alice",
+            "alice@example.com",
+            "2019-01-02T03:04:05+00:00",
+        );
+        repository.write("readme.md", "Upstream, changed.\n");
+        let imported = commit(
+            &repository,
+            "Bob",
+            "bob@example.com",
+            "2020-01-02T03:04:05+00:00",
+        );
+        repository.write("readme.md", "Our own.\n");
+        commit(
+            &repository,
+            "Carol",
+            "carol@example.com",
+            "2021-01-02T03:04:05+00:00",
+        );
+        repository.write(
+            ".contributors.toml",
+            format!(
+                "[[contribution]]\npath = \"src/ported.rs\"\ntime = 2018-01-01\norigin = \"upstream\"\nlicense = \"Apache-2.0\"\nhistory = \"{imported}\"\nauthor = {{ name = \"Upstream\" }}\n"
+            ),
+        );
+        let contributors = Contributors::load(repository.root()).unwrap();
+        let excluded = BTreeSet::from(["src/ported.rs".to_owned()]);
+        // Alice's and Bob's commits changed a file that is not the origin's, but they are the origin's history.
+        assert_eq!(
+            statements_of(super::repository(repository.root(), &contributors, &excluded).unwrap()),
+            ["Copyright, 2021, by Carol."]
+        );
+        // The origin's files keep the authors of their history.
+        assert_eq!(
+            statements_of(super::history(repository.root(), Path::new("src/ported.rs")).unwrap()),
+            ["Copyright, 2019, by Alice."]
+        );
+
+        // Upstream commits merged after `history`, on a branch from it, are not part of it, so they count, as does the merge.
+        assert_success(&repository.git(&["checkout", "--quiet", "-b", "upstream", &imported]));
+        repository.write("notes.md", "Upstream, later.\n");
+        commit(
+            &repository,
+            "Dave",
+            "dave@example.com",
+            "2022-01-02T03:04:05+00:00",
+        );
+        assert_success(&repository.git(&["checkout", "--quiet", "-"]));
+        assert_success(
+            &std::process::Command::new("git")
+                .current_dir(repository.root())
+                .args([
+                    "-c",
+                    "user.name=Erin",
+                    "-c",
+                    "user.email=erin@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "merge",
+                    "--quiet",
+                    "--no-ff",
+                    "--no-edit",
+                    "upstream",
+                ])
+                .env("GIT_AUTHOR_DATE", "2023-01-02T03:04:05+00:00")
+                .env("GIT_COMMITTER_DATE", "2023-01-02T03:04:05+00:00")
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(
+            statements_of(super::repository(repository.root(), &contributors, &excluded).unwrap()),
+            [
+                "Copyright, 2021, by Carol.",
+                "Copyright, 2022, by Dave.",
+                "Copyright, 2023, by Erin."
+            ]
+        );
+
+        // A history that another repository does not have fails there.
+        let other = GitRepository::new();
+        assert!(super::repository(other.root(), &contributors, &BTreeSet::new()).is_err());
     }
 
     #[test]
