@@ -5,7 +5,7 @@
 
 use crate::authorship::Copyright;
 use crate::contributors::Contributors;
-use crate::licenses::{self, License};
+use crate::licenses::{self, Layout, License};
 use crate::packages::{self, Package};
 use base_markdown::normalize_markdown;
 use std::collections::{BTreeMap, BTreeSet};
@@ -238,7 +238,7 @@ impl Document {
     }
 }
 
-/// The start of a license file, before `base_markdown::normalize_markdown` writes it: the license's title, the copyright lines, one per line, and its text, in a code block when it is preformatted.
+/// The start of a license file, before `base_markdown::normalize_markdown` writes it: the license's title, the copyright lines, one per line, its text, as its layout says, and the line ending its terms, if it has one.
 pub(crate) fn license_text(license: &License, copyrights: &[Copyright]) -> String {
     let mut output = format!("{}\n\n", license.title);
     for copyright in copyrights {
@@ -248,12 +248,16 @@ pub(crate) fn license_text(license: &License, copyrights: &[Copyright]) -> Strin
     if !copyrights.is_empty() {
         output.push('\n');
     }
-    if license.preformatted {
-        output.push_str("```text\n");
-        output.push_str(license.text);
-        output.push_str("```\n");
-    } else {
-        output.push_str(license.text);
+    match license.layout {
+        Layout::CodeBlock(info) => {
+            output.push_str(&format!("```{info}\n"));
+            output.push_str(license.text);
+            output.push_str("```\n");
+        }
+        Layout::Paragraphs => output.push_str(license.text),
+    }
+    if let Some(end) = license.end {
+        output.push_str(&format!("\n{end}\n"));
     }
     output
 }
@@ -457,6 +461,29 @@ mod tests {
             root.contains("- `crates/suite/src/a.rs`\n- `tools/port.py`\n"),
             "{root}"
         );
+    }
+
+    #[test]
+    fn renders_the_zlib_license_as_licensee_detects_it() {
+        let document = Document {
+            path: "license-zlib-rs.md".to_owned(),
+            origin: "zlib-rs".to_owned(),
+            license: &licenses::ZLIB,
+            directory: String::new(),
+            files: vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()],
+        };
+        let rendered = document
+            .render(&[Copyright::new(2024, 2025, "Folkert de Vries")], None)
+            .unwrap();
+        // licensee keeps a code block's info string as a word of the text, and counts the list of files against the license unless a line ending the terms comes before it.
+        assert_eq!(
+            rendered,
+            format!(
+                "# zlib License\n\nCopyright, 2024-2025, by Folkert de Vries.\n\n```\n{}```\n\n*End of terms and conditions*\n\n## Files\n\nThe license above applies to these files, which come from `zlib-rs`:\n\n- `src/a.rs`\n- `src/b.rs`\n\n{MARKER}\n",
+                licenses::ZLIB.text
+            )
+        );
+        assert_eq!(normalize_markdown(&rendered).unwrap(), rendered);
     }
 
     #[test]

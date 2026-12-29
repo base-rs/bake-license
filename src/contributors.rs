@@ -8,7 +8,7 @@ use bake::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Component, Path};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use toml_edit::{DocumentMut, Item, Table, Value};
 
 const FILE_NAME: &str = ".contributors.toml";
@@ -20,7 +20,6 @@ pub(crate) struct Contribution {
     author: String,
     year: u16,
     origin: Option<Origin>,
-    history: Option<String>,
 }
 
 /// Where the files a contribution names come from, and the license they are released under there and here, instead of the MIT License.
@@ -48,11 +47,6 @@ impl Contribution {
         self.origin.as_ref()
     }
 
-    /// The commit, as a full object name, whose history, it and its ancestors, the contribution says came from its origin.
-    pub(crate) fn history(&self) -> Option<&str> {
-        self.history.as_deref()
-    }
-
     fn applies_to(&self, path: &Path) -> bool {
         let path = normalized(path);
         self.paths
@@ -61,9 +55,12 @@ impl Contribution {
     }
 }
 
-/// The contributions a repository records outside its Git history. Empty when it has no `.contributors.toml`.
+/// The contributions a repository records outside its Git history, and the commit that ends the Git history it imported from an origin, if one does. Empty when it has no `.contributors.toml`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct Contributors(Vec<Contribution>);
+pub(crate) struct Contributors {
+    contributions: Vec<Contribution>,
+    history: Option<String>,
+}
 
 impl Contributors {
     /// Load `.contributors.toml` from the repository root, mapping authors through the repository's `.mailmap` and skipping bots, as for Git authors.
@@ -83,32 +80,45 @@ impl Contributors {
         let entries =
             parse(&contents).map_err(|error| Error::new(format!("{FILE_NAME}: {error}")))?;
         check_paths(root, executable, &entries)?;
-        let histories = resolve_histories(root, executable, &entries)?;
+        // The history is the repository's, whoever the contribution that gives it is by, so a bot's contribution, skipped below, keeps it.
+        let history = entries
+            .iter()
+            .enumerate()
+            .find_map(|(index, entry)| Some((index, entry.history.as_deref()?)));
+        if let Some((index, history)) = history {
+            check_history(root, executable, index, history)?;
+        }
+        let history = history.map(|(_, history)| history.to_owned());
         let names = mailmap_names(root, executable, &entries)?;
-        Ok(Self(
-            entries
+        Ok(Self {
+            contributions: entries
                 .into_iter()
-                .zip(names.into_iter().zip(histories))
-                .filter(|(_, (author, _))| !author.ends_with("[bot]"))
-                .map(|(entry, (author, history))| Contribution {
+                .zip(names)
+                .filter(|(_, author)| !author.ends_with("[bot]"))
+                .map(|(entry, author)| Contribution {
                     paths: entry.paths,
                     author,
                     year: entry.year,
                     origin: entry.origin,
-                    history,
                 })
                 .collect(),
-        ))
+            history,
+        })
     }
 
     /// Every contribution.
     pub(crate) fn repository(&self) -> impl Iterator<Item = &Contribution> {
-        self.0.iter()
+        self.contributions.iter()
+    }
+
+    /// The commit, by its full object name, that ends the Git history the repository imported from an origin: it and its ancestors are the origin's work.
+    pub(crate) fn history(&self) -> Option<&str> {
+        self.history.as_deref()
     }
 
     /// The contributions that name `path`, relative to the repository root.
     pub(crate) fn file<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a Contribution> {
-        self.0
+        self.contributions
             .iter()
             .filter(move |contribution| contribution.applies_to(path))
     }
@@ -165,7 +175,23 @@ fn parse(contents: &str) -> std::result::Result<Vec<Entry>, String> {
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
     check_origins(&entries)?;
+    check_histories(&entries)?;
     Ok(entries)
+}
+
+/// The repository has one Git history, so one contribution at most can say where the part it imported from an origin ends.
+fn check_histories(entries: &[Entry]) -> std::result::Result<(), String> {
+    let mut histories = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.history.is_some())
+        .map(|(index, _)| index + 1);
+    if let (Some(first), Some(second)) = (histories.next(), histories.next()) {
+        return Err(format!(
+            "contribution {second}: `history` is given by contribution {first} already; it applies to the whole repository, so give it once, as the newest commit taken from the origin"
+        ));
+    }
+    Ok(())
 }
 
 /// Every contribution from one origin must give it the same license, and a file can come from one origin only, so that each file has exactly one license.
@@ -216,8 +242,15 @@ fn entry(table: &Table) -> std::result::Result<Entry, String> {
     let paths = paths(table)?;
     let origin = origin(table, &paths)?;
     let history = optional_string(table.get("history"), "history")?;
-    if history.is_some() && origin.is_none() {
-        return Err("`history` needs the `origin` the history came from".to_owned());
+    if let Some(history) = &history {
+        if origin.is_none() {
+            return Err("`history` needs the `origin` the history came from".to_owned());
+        }
+        if !is_object_name(history) {
+            return Err(format!(
+                "`history` {history:?} must be the full name of a commit, 40 lowercase hexadecimal digits, or 64 in a SHA-256 repository, as `git rev-parse` writes it"
+            ));
+        }
     }
     let year = match table.get("time").and_then(Item::as_value) {
         Some(Value::Datetime(time)) => time
@@ -446,35 +479,56 @@ fn check_paths(root: &Path, executable: &str, entries: &[Entry]) -> Result<()> {
     Ok(())
 }
 
-// A history must name a commit of the repository, so that a mistyped one fails instead of silently counting the origin's commits towards `license.md`. Each is resolved to its full object name.
-fn resolve_histories(
-    root: &Path,
-    executable: &str,
-    entries: &[Entry],
-) -> Result<Vec<Option<String>>> {
-    entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            let Some(history) = &entry.history else {
-                return Ok(None);
-            };
-            let revision = format!("{history}^{{commit}}");
-            run_git(
-                root,
-                executable,
-                &["rev-parse", "--verify", "--quiet", "--end-of-options", &revision],
-                "",
-            )
-            .map(|output| Some(output.trim().to_owned()))
-            .map_err(|error| {
-                Error::new(format!(
-                    "{FILE_NAME}: contribution {}: `history` {history:?} is not a commit of the repository: {error}",
-                    index + 1
-                ))
-            })
-        })
-        .collect()
+/// Whether `name` is a full object name as Git writes it: 40 lowercase hexadecimal digits, or 64 for SHA-256, so that a branch, tag or other revision, which can move, cannot be given.
+fn is_object_name(name: &str) -> bool {
+    matches!(name.len(), 40 | 64)
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+// A history must name a commit that the current branch has, so that a mistyped one fails instead of silently counting the origin's commits towards `license.md`.
+fn check_history(root: &Path, executable: &str, index: usize, history: &str) -> Result<()> {
+    let fail = |reason: String| {
+        Err(Error::new(format!(
+            "{FILE_NAME}: contribution {}: `history` {history:?} {reason}",
+            index + 1
+        )))
+    };
+    // Both commands run, so that one failure to run Git is reported for both.
+    let [object, ancestry]: [Output; 2] = [
+        &["cat-file", "-t", history][..],
+        &["merge-base", "--is-ancestor", history, "HEAD"],
+    ]
+    .map(|arguments| {
+        Command::new(executable)
+            .current_dir(root)
+            .args(arguments)
+            .output()
+    })
+    .into_iter()
+    .collect::<std::io::Result<Vec<_>>>()
+    .map_err(|error| Error::new(format!("git: {error}")))?
+    .try_into()
+    .expect("two commands ran");
+    let kind = String::from_utf8_lossy(&object.stdout);
+    if !object.status.success() {
+        return fail("is not an object of the repository; give the newest commit taken from the origin, which a shallow clone may not have: fetch the full history with `git fetch --unshallow`".to_owned());
+    }
+    if kind.trim() != "commit" {
+        return fail(format!(
+            "names a {}, not a commit; give the newest commit taken from the origin",
+            kind.trim()
+        ));
+    }
+    match ancestry.status.code() {
+        Some(0) => Ok(()),
+        Some(1) => fail("is not an ancestor of HEAD, so it would leave out no commit; give the newest commit taken from the origin that the current branch has merged".to_owned()),
+        _ => Err(Error::new(format!(
+            "git merge-base failed: {}",
+            String::from_utf8_lossy(&ancestry.stderr).trim()
+        ))),
+    }
 }
 
 fn run_git(root: &Path, executable: &str, arguments: &[&str], input: &str) -> Result<String> {
@@ -528,7 +582,7 @@ fn clean(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::GitRepository;
+    use crate::test_support::{GitRepository, assert_success};
 
     #[test]
     fn a_repository_without_a_contributors_file_has_no_contributions() {
@@ -588,7 +642,7 @@ author = { name = "builder[bot]", email = "bot@example.com" }
     }
 
     #[test]
-    fn resolves_an_origins_history_to_a_commit_of_the_repository() {
+    fn checks_that_an_origins_history_is_a_commit_the_current_branch_has() {
         let repository = GitRepository::new();
         repository.write("src/a.rs", "pub fn a() {}\n");
         let revision = repository.commit(
@@ -597,30 +651,105 @@ author = { name = "builder[bot]", email = "bot@example.com" }
             "2020-01-02T03:04:05+00:00",
             "Add a",
         );
-        let contribution = |history: &str| {
+        let contribution = |history: &str, author: &str| {
             format!(
-                "[[contribution]]\npath = \"src/a.rs\"\norigin = \"upstream\"\nlicense = \"Apache-2.0\"\nhistory = {history:?}\ntime = 2019-01-01\nauthor = {{ name = \"Upstream\" }}\n"
+                "[[contribution]]\npath = \"src/a.rs\"\norigin = \"upstream\"\nlicense = \"Apache-2.0\"\nhistory = {history:?}\ntime = 2019-01-01\nauthor = {{ name = {author:?} }}\n"
             )
         };
-        repository.write(FILE_NAME, contribution(&revision[..8]));
+        let error = |history: &str| {
+            repository.write(FILE_NAME, contribution(history, "Upstream"));
+            Contributors::load(repository.root())
+                .unwrap_err()
+                .to_string()
+        };
+        repository.write(FILE_NAME, contribution(&revision, "Upstream"));
         let contributors = Contributors::load(repository.root()).unwrap();
-        let all: Vec<_> = contributors.repository().collect();
-        assert_eq!(all[0].history(), Some(revision.as_str()));
+        assert_eq!(contributors.history(), Some(revision.as_str()));
+        // The history is the repository's, so a bot's contribution, which is skipped, still gives it.
+        repository.write(FILE_NAME, contribution(&revision, "builder[bot]"));
+        let contributors = Contributors::load(repository.root()).unwrap();
+        assert_eq!(contributors.repository().count(), 0);
+        assert_eq!(contributors.history(), Some(revision.as_str()));
 
-        repository.write(FILE_NAME, contribution("missing"));
-        let error = Contributors::load(repository.root())
-            .unwrap_err()
-            .to_string();
+        // Only a full object name, which cannot move, is accepted.
+        for history in [
+            "HEAD",
+            "main",
+            &revision[..12],
+            &revision.to_uppercase(),
+            &format!("{revision}0"),
+        ] {
+            assert_eq!(
+                error(history),
+                format!(
+                    ".contributors.toml: contribution 1: `history` {history:?} must be the full name of a commit, 40 lowercase hexadecimal digits, or 64 in a SHA-256 repository, as `git rev-parse` writes it"
+                )
+            );
+        }
+        for missing in ["0".repeat(40), "a".repeat(64)] {
+            assert_eq!(
+                error(&missing),
+                format!(
+                    ".contributors.toml: contribution 1: `history` {missing:?} is not an object of the repository; give the newest commit taken from the origin, which a shallow clone may not have: fetch the full history with `git fetch --unshallow`"
+                )
+            );
+        }
+        let tree = repository.git(&["rev-parse", "HEAD^{tree}"]);
+        let tree = String::from_utf8(tree.stdout).unwrap();
+        let tree = tree.trim();
+        assert_eq!(
+            error(tree),
+            format!(
+                ".contributors.toml: contribution 1: `history` {tree:?} names a tree, not a commit; give the newest commit taken from the origin"
+            )
+        );
+
+        // A commit that the current branch has not merged would leave nothing out.
+        assert_success(&repository.git(&["checkout", "--quiet", "-b", "side"]));
+        repository.write("src/b.rs", "pub fn b() {}\n");
+        let side = repository.commit(
+            "Bob",
+            "bob@example.com",
+            "2021-01-02T03:04:05+00:00",
+            "Add b",
+        );
+        assert_success(&repository.git(&["checkout", "--quiet", "-"]));
+        assert_eq!(
+            error(&side),
+            format!(
+                ".contributors.toml: contribution 1: `history` {side:?} is not an ancestor of HEAD, so it would leave out no commit; give the newest commit taken from the origin that the current branch has merged"
+            )
+        );
+        // Without a HEAD to compare with, Git's own error is reported.
+        assert_success(&repository.git(&["checkout", "--quiet", "--orphan", "empty"]));
         assert!(
-            error.starts_with(
-                ".contributors.toml: contribution 1: `history` \"missing\" is not a commit of the repository: "
+            error(&revision).starts_with("git merge-base failed: fatal: "),
+            "{}",
+            error(&revision)
+        );
+        assert!(check_history(repository.root(), "missing-git-for-test", 0, &revision).is_err());
+
+        // One history at most, since it applies to the whole repository.
+        repository.write(
+            FILE_NAME,
+            format!(
+                "{}\n[[contribution]]\npath = \"src/a.rs\"\ntime = 2020-01-01\nauthor = {{ name = \"Alice\" }}\n\n{}",
+                contribution(&revision, "Upstream"),
+                contribution(&revision, "Upstream")
             ),
-            "{error}"
+        );
+        assert_eq!(
+            Contributors::load(repository.root())
+                .unwrap_err()
+                .to_string(),
+            ".contributors.toml: contribution 3: `history` is given by contribution 1 already; it applies to the whole repository, so give it once, as the newest commit taken from the origin"
         );
 
         repository.write(
             FILE_NAME,
-            "[[contribution]]\npath = \"src/a.rs\"\nhistory = \"HEAD\"\ntime = 2019-01-01\nauthor = { name = \"Upstream\" }\n",
+            format!(
+                "[[contribution]]\npath = \"src/a.rs\"\nhistory = {revision:?}\ntime = 2019-01-01\nauthor = {{ name = \"Upstream\" }}\n"
+            ),
         );
         assert_eq!(
             Contributors::load(repository.root())
@@ -664,7 +793,6 @@ author = { name = "builder[bot]", email = "bot@example.com" }
             author: "Alice".to_owned(),
             year: 2020,
             origin: None,
-            history: None,
         };
         assert!(contribution.applies_to(Path::new("src/lib.rs")));
         assert!(contribution.applies_to(Path::new("./src/other.rs")));
