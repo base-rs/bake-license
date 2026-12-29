@@ -40,8 +40,17 @@ pub(crate) const APACHE_2_0: License = License {
     preformatted: true,
 };
 
+/// The zlib License, as zlib and the projects derived from it, such as zlib-rs, distribute it: its title, as the heading, and its terms, in a code block, since Markdown would reflow its numbered restrictions. It has no version, and the copyright lines go before its terms, where zlib puts its own.
+pub(crate) const ZLIB: License = License {
+    identifier: "Zlib",
+    name: "zlib License",
+    title: "# zlib License",
+    text: include_str!("licenses/zlib.txt"),
+    preformatted: true,
+};
+
 /// Every license bake-license can write, in the order of their identifiers.
-pub(crate) const LICENSES: [&License; 2] = [&APACHE_2_0, &MIT];
+pub(crate) const LICENSES: [&License; 3] = [&APACHE_2_0, &MIT, &ZLIB];
 
 /// The license with this SPDX identifier, compared exactly, in its canonical form; SPDX matches identifiers in any case, so the package check refuses a known one written in another.
 pub(crate) fn find(identifier: &str) -> Option<&'static License> {
@@ -50,13 +59,16 @@ pub(crate) fn find(identifier: &str) -> Option<&'static License> {
         .find(|license| license.identifier == identifier)
 }
 
-/// The known identifiers, for error messages: "`Apache-2.0` or `MIT`".
+/// The known identifiers, for error messages: "`Apache-2.0`, `MIT` or `Zlib`".
 pub(crate) fn known() -> String {
-    LICENSES
+    let identifiers: Vec<_> = LICENSES
         .iter()
         .map(|license| format!("`{}`", license.identifier))
-        .collect::<Vec<_>>()
-        .join(" or ")
+        .collect();
+    let (last, rest) = identifiers
+        .split_last()
+        .expect("bake-license knows at least one license");
+    format!("{} or {last}", rest.join(", "))
 }
 
 impl License {
@@ -74,9 +86,11 @@ mod tests {
     fn finds_licenses_by_their_exact_identifiers() {
         assert_eq!(find("MIT"), Some(&MIT));
         assert_eq!(find("Apache-2.0"), Some(&APACHE_2_0));
+        assert_eq!(find("Zlib"), Some(&ZLIB));
         assert_eq!(find("apache-2.0"), None);
+        assert_eq!(find("zlib"), None);
         assert_eq!(find("GPL-3.0-only"), None);
-        assert_eq!(known(), "`Apache-2.0` or `MIT`");
+        assert_eq!(known(), "`Apache-2.0`, `MIT` or `Zlib`");
         assert!(LICENSES.is_sorted_by_key(|license| license.identifier));
     }
 
@@ -87,6 +101,7 @@ mod tests {
             APACHE_2_0.header(),
             "// Released under the Apache License 2.0."
         );
+        assert_eq!(ZLIB.header(), "// Released under the zlib License.");
     }
 
     #[test]
@@ -104,6 +119,10 @@ mod tests {
                 .ends_with("\n   END OF TERMS AND CONDITIONS\n")
         );
         assert!(!APACHE_2_0.text.contains("APPENDIX"));
+        assert!(ZLIB.text.starts_with("This software is provided 'as-is'"));
+        assert!(ZLIB.text.ends_with(
+            "3. This notice may not be removed or altered from any source distribution.\n"
+        ));
         // licensee would not strip the title block inside the code block, nor the URL that `normalize_markdown` makes an autolink.
         assert_eq!(
             APACHE_2_0.title,

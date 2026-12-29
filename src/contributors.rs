@@ -20,6 +20,7 @@ pub(crate) struct Contribution {
     author: String,
     year: u16,
     origin: Option<Origin>,
+    history: Option<String>,
 }
 
 /// Where the files a contribution names come from, and the license they are released under there and here, instead of the MIT License.
@@ -45,6 +46,11 @@ impl Contribution {
 
     pub(crate) fn origin(&self) -> Option<&Origin> {
         self.origin.as_ref()
+    }
+
+    /// The commit, as a full object name, whose history, it and its ancestors, the contribution says came from its origin.
+    pub(crate) fn history(&self) -> Option<&str> {
+        self.history.as_deref()
     }
 
     fn applies_to(&self, path: &Path) -> bool {
@@ -77,17 +83,19 @@ impl Contributors {
         let entries =
             parse(&contents).map_err(|error| Error::new(format!("{FILE_NAME}: {error}")))?;
         check_paths(root, executable, &entries)?;
+        let histories = resolve_histories(root, executable, &entries)?;
         let names = mailmap_names(root, executable, &entries)?;
         Ok(Self(
             entries
                 .into_iter()
-                .zip(names)
-                .filter(|(_, author)| !author.ends_with("[bot]"))
-                .map(|(entry, author)| Contribution {
+                .zip(names.into_iter().zip(histories))
+                .filter(|(_, (author, _))| !author.ends_with("[bot]"))
+                .map(|(entry, (author, history))| Contribution {
                     paths: entry.paths,
                     author,
                     year: entry.year,
                     origin: entry.origin,
+                    history,
                 })
                 .collect(),
         ))
@@ -113,6 +121,7 @@ struct Entry {
     email: Option<String>,
     year: u16,
     origin: Option<Origin>,
+    history: Option<String>,
 }
 
 fn parse(contents: &str) -> std::result::Result<Vec<Entry>, String> {
@@ -199,13 +208,17 @@ fn entry(table: &Table) -> std::result::Result<Entry, String> {
     if let Some(key) = table.iter().map(|(key, _)| key).find(|key| {
         !matches!(
             *key,
-            "path" | "paths" | "time" | "author" | "origin" | "license"
+            "path" | "paths" | "time" | "author" | "origin" | "license" | "history"
         )
     }) {
         return Err(format!("unknown key `{key}`"));
     }
     let paths = paths(table)?;
     let origin = origin(table, &paths)?;
+    let history = optional_string(table.get("history"), "history")?;
+    if history.is_some() && origin.is_none() {
+        return Err("`history` needs the `origin` the history came from".to_owned());
+    }
     let year = match table.get("time").and_then(Item::as_value) {
         Some(Value::Datetime(time)) => time
             .value()
@@ -257,6 +270,7 @@ fn entry(table: &Table) -> std::result::Result<Entry, String> {
         email,
         year,
         origin,
+        history,
     })
 }
 
@@ -432,6 +446,37 @@ fn check_paths(root: &Path, executable: &str, entries: &[Entry]) -> Result<()> {
     Ok(())
 }
 
+// A history must name a commit of the repository, so that a mistyped one fails instead of silently counting the origin's commits towards `license.md`. Each is resolved to its full object name.
+fn resolve_histories(
+    root: &Path,
+    executable: &str,
+    entries: &[Entry],
+) -> Result<Vec<Option<String>>> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let Some(history) = &entry.history else {
+                return Ok(None);
+            };
+            let revision = format!("{history}^{{commit}}");
+            run_git(
+                root,
+                executable,
+                &["rev-parse", "--verify", "--quiet", "--end-of-options", &revision],
+                "",
+            )
+            .map(|output| Some(output.trim().to_owned()))
+            .map_err(|error| {
+                Error::new(format!(
+                    "{FILE_NAME}: contribution {}: `history` {history:?} is not a commit of the repository: {error}",
+                    index + 1
+                ))
+            })
+        })
+        .collect()
+}
+
 fn run_git(root: &Path, executable: &str, arguments: &[&str], input: &str) -> Result<String> {
     let mut child = Command::new(executable)
         .current_dir(root)
@@ -543,6 +588,59 @@ author = { name = "builder[bot]", email = "bot@example.com" }
     }
 
     #[test]
+    fn resolves_an_origins_history_to_a_commit_of_the_repository() {
+        let repository = GitRepository::new();
+        repository.write("src/a.rs", "pub fn a() {}\n");
+        let revision = repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2020-01-02T03:04:05+00:00",
+            "Add a",
+        );
+        let contribution = |history: &str| {
+            format!(
+                "[[contribution]]\npath = \"src/a.rs\"\norigin = \"upstream\"\nlicense = \"Apache-2.0\"\nhistory = {history:?}\ntime = 2019-01-01\nauthor = {{ name = \"Upstream\" }}\n"
+            )
+        };
+        repository.write(FILE_NAME, contribution(&revision[..8]));
+        let contributors = Contributors::load(repository.root()).unwrap();
+        let all: Vec<_> = contributors.repository().collect();
+        assert_eq!(all[0].history(), Some(revision.as_str()));
+
+        repository.write(FILE_NAME, contribution("missing"));
+        let error = Contributors::load(repository.root())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(
+                ".contributors.toml: contribution 1: `history` \"missing\" is not a commit of the repository: "
+            ),
+            "{error}"
+        );
+
+        repository.write(
+            FILE_NAME,
+            "[[contribution]]\npath = \"src/a.rs\"\nhistory = \"HEAD\"\ntime = 2019-01-01\nauthor = { name = \"Upstream\" }\n",
+        );
+        assert_eq!(
+            Contributors::load(repository.root())
+                .unwrap_err()
+                .to_string(),
+            ".contributors.toml: contribution 1: `history` needs the `origin` the history came from"
+        );
+        repository.write(
+            FILE_NAME,
+            "[[contribution]]\npath = \"src/a.rs\"\norigin = \"upstream\"\nlicense = \"Apache-2.0\"\nhistory = 1\ntime = 2019-01-01\nauthor = { name = \"Upstream\" }\n",
+        );
+        assert_eq!(
+            Contributors::load(repository.root())
+                .unwrap_err()
+                .to_string(),
+            ".contributors.toml: contribution 1: `history` must be a string"
+        );
+    }
+
+    #[test]
     fn contributions_without_emails_keep_their_names_without_consulting_the_mailmap() {
         let repository = GitRepository::new();
         repository.write(
@@ -566,6 +664,7 @@ author = { name = "builder[bot]", email = "bot@example.com" }
             author: "Alice".to_owned(),
             year: 2020,
             origin: None,
+            history: None,
         };
         assert!(contribution.applies_to(Path::new("src/lib.rs")));
         assert!(contribution.applies_to(Path::new("./src/other.rs")));
@@ -728,6 +827,7 @@ author = { name = "builder[bot]", email = "bot@example.com" }
                 email: Some("sam@example.com".to_owned()),
                 year: 2020,
                 origin: None,
+                history: None,
             }]
         );
         assert!(
@@ -853,7 +953,7 @@ author = { name = "builder[bot]", email = "bot@example.com" }
             ),
             (
                 "path = \"a.rs\"\norigin = \"x\"\nlicense = \"apache-2.0\"",
-                "unknown `license` \"apache-2.0\"; expected the SPDX identifier `Apache-2.0` or `MIT`",
+                "unknown `license` \"apache-2.0\"; expected the SPDX identifier `Apache-2.0`, `MIT` or `Zlib`",
             ),
             (
                 "origin = \"x\"\nlicense = \"Apache-2.0\"",
@@ -899,7 +999,7 @@ author = { name = "builder[bot]", email = "bot@example.com" }
 
     #[test]
     fn rejects_an_origin_with_two_licenses_and_a_file_from_two_origins() {
-        // The table holds one license besides the default, so two licenses for one origin can only come from a contribution built directly.
+        // Contributions built directly, so that the check is tested apart from parsing.
         let entry = |paths: &[&str], name: &str, license: &'static License| Entry {
             paths: paths.iter().map(|path| (*path).to_owned()).collect(),
             name: "A".to_owned(),
@@ -909,6 +1009,7 @@ author = { name = "builder[bot]", email = "bot@example.com" }
                 name: name.to_owned(),
                 license,
             }),
+            history: None,
         };
         let plain = Entry {
             origin: None,

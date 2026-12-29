@@ -56,7 +56,10 @@ pub(crate) fn repository(
     contributors: &Contributors,
     excluded: &BTreeSet<String>,
 ) -> Result<Vec<Copyright>> {
-    let skipped = origin_only_revisions(root, excluded, "git")?;
+    let mut skipped = origin_only_revisions(root, excluded, "git")?;
+    for history in contributors.repository().filter_map(Contribution::history) {
+        skipped.extend(history_revisions(root, history, "git")?);
+    }
     let mut years = collect_with_git(root, None, &skipped, "git")?;
     for contribution in contributors.repository() {
         if contribution.origin().is_none() {
@@ -274,6 +277,18 @@ fn commits_with_changes(output: &[u8]) -> Vec<(String, Vec<Change>)> {
         });
     }
     commits
+}
+
+/// The commits of a history that came from an origin: `revision` and its ancestors.
+fn history_revisions(root: &Path, revision: &str, executable: &str) -> Result<Vec<String>> {
+    let output = git_command(root, executable)
+        .args(["rev-list", "--end-of-options", revision, "--"])
+        .output()?;
+    ensure_success(&output.status, &output.stderr, "git rev-list")?;
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect())
 }
 
 /// The commits that changed only the `excluded` files, by the names they had then, which `license.md` leaves out.
@@ -763,6 +778,56 @@ mod tests {
                 ["Cargo.toml", "data/a.json"]
             );
         }
+    }
+
+    #[test]
+    fn leaves_out_the_commits_of_an_origins_history() {
+        let repository = GitRepository::new();
+        repository.write("readme.md", "Upstream.\n");
+        repository.write("src/ported.rs", "pub fn ported() {}\n");
+        commit(
+            &repository,
+            "Alice",
+            "alice@example.com",
+            "2019-01-02T03:04:05+00:00",
+        );
+        repository.write("readme.md", "Upstream, changed.\n");
+        let imported = commit(
+            &repository,
+            "Bob",
+            "bob@example.com",
+            "2020-01-02T03:04:05+00:00",
+        );
+        repository.write("readme.md", "Our own.\n");
+        commit(
+            &repository,
+            "Carol",
+            "carol@example.com",
+            "2021-01-02T03:04:05+00:00",
+        );
+        repository.write(
+            ".contributors.toml",
+            format!(
+                "[[contribution]]\npath = \"src/ported.rs\"\ntime = 2018-01-01\norigin = \"upstream\"\nlicense = \"Apache-2.0\"\nhistory = \"{}\"\nauthor = {{ name = \"Upstream\" }}\n",
+                &imported[..12]
+            ),
+        );
+        let contributors = Contributors::load(repository.root()).unwrap();
+        let excluded = BTreeSet::from(["src/ported.rs".to_owned()]);
+        // Alice's and Bob's commits changed a file that is not the origin's, but they are the origin's history.
+        assert_eq!(
+            statements_of(super::repository(repository.root(), &contributors, &excluded).unwrap()),
+            ["Copyright, 2021, by Carol."]
+        );
+        // The origin's files keep the authors of their history.
+        assert_eq!(
+            statements_of(super::history(repository.root(), Path::new("src/ported.rs")).unwrap()),
+            ["Copyright, 2019, by Alice."]
+        );
+        // A history that another repository does not have fails there.
+        let other = GitRepository::new();
+        assert!(super::repository(other.root(), &contributors, &BTreeSet::new()).is_err());
+        assert!(history_revisions(repository.root(), &imported, "missing-git-for-test").is_err());
     }
 
     #[test]
