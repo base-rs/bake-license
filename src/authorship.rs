@@ -57,7 +57,7 @@ pub(crate) fn repository(
     excluded: &BTreeSet<String>,
 ) -> Result<Vec<Copyright>> {
     let skipped = origin_only_revisions(root, excluded, "git")?;
-    let mut years = collect_with_git(root, None, contributors.history(), &skipped, "git")?;
+    let mut years = collect_with_git(root, None, contributors.history_end(), &skipped, "git")?;
     for contribution in contributors.repository() {
         if contribution.origin().is_none() {
             years.add(contribution.author(), contribution.year());
@@ -153,11 +153,11 @@ fn parse_rust_paths(output: &[u8]) -> Result<Vec<String>> {
     Ok(rust_paths)
 }
 
-/// The years of the authors of the commits on `path`, or on the whole repository, apart from `history` and its ancestors, the Git history imported from an origin, which `Contributors` has checked HEAD has.
+/// The years of the authors of the commits on `path`, or on the whole repository, apart from `history_end` and its ancestors, the Git history imported from an origin, which `Contributors` has checked HEAD has.
 fn collect_with_git(
     root: &Path,
     path: Option<&Path>,
-    history: Option<&str>,
+    history_end: Option<&str>,
     skipped: &HashSet<String>,
     executable: &str,
 ) -> Result<Years> {
@@ -167,8 +167,8 @@ fn collect_with_git(
     if path.is_some() {
         command.arg("--follow");
     }
-    if let Some(history) = history {
-        command.args(["HEAD", &format!("^{history}")]);
+    if let Some(history_end) = history_end {
+        command.args(["HEAD", &format!("^{history_end}")]);
     }
     command
         .arg("--")

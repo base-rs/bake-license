@@ -59,7 +59,7 @@ impl Contribution {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Contributors {
     contributions: Vec<Contribution>,
-    history: Option<String>,
+    history_end: Option<String>,
 }
 
 impl Contributors {
@@ -80,15 +80,15 @@ impl Contributors {
         let entries =
             parse(&contents).map_err(|error| Error::new(format!("{FILE_NAME}: {error}")))?;
         check_paths(root, executable, &entries)?;
-        // The history is the repository's, whoever the contribution that gives it is by, so a bot's contribution, skipped below, keeps it.
-        let history = entries
+        // The imported history is the repository's, whoever the contribution that gives it is by, so a bot's contribution, skipped below, keeps it.
+        let history_end = entries
             .iter()
             .enumerate()
             .find_map(|(index, entry)| Some((index, entry.history.as_deref()?)));
-        if let Some((index, history)) = history {
-            check_history(root, executable, index, history)?;
+        if let Some((index, commit)) = history_end {
+            check_history_end(root, executable, index, commit)?;
         }
-        let history = history.map(|(_, history)| history.to_owned());
+        let history_end = history_end.map(|(_, commit)| commit.to_owned());
         let names = mailmap_names(root, executable, &entries)?;
         Ok(Self {
             contributions: entries
@@ -102,7 +102,7 @@ impl Contributors {
                     origin: entry.origin,
                 })
                 .collect(),
-            history,
+            history_end,
         })
     }
 
@@ -111,9 +111,9 @@ impl Contributors {
         self.contributions.iter()
     }
 
-    /// The commit, by its full object name, that ends the Git history the repository imported from an origin: it and its ancestors are the origin's work.
-    pub(crate) fn history(&self) -> Option<&str> {
-        self.history.as_deref()
+    /// The commit, by its full object name, that ends the Git history the repository imported from an origin, which `history` gives: it and its ancestors are the origin's work.
+    pub(crate) fn history_end(&self) -> Option<&str> {
+        self.history_end.as_deref()
     }
 
     /// The contributions that name `path`, relative to the repository root.
@@ -487,48 +487,48 @@ fn is_object_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-// A history must name a commit that the current branch has, so that a mistyped one fails instead of silently counting the origin's commits towards `license.md`.
-fn check_history(root: &Path, executable: &str, index: usize, history: &str) -> Result<()> {
-    let fail = |reason: String| {
-        Err(Error::new(format!(
-            "{FILE_NAME}: contribution {}: `history` {history:?} {reason}",
+// `history` must name a commit that the current branch has, so that a mistyped one fails instead of silently counting the origin's commits towards `license.md`.
+fn check_history_end(root: &Path, executable: &str, index: usize, commit: &str) -> Result<()> {
+    let fail = |reason: &str| {
+        Error::new(format!(
+            "{FILE_NAME}: contribution {}: `history` {commit:?} {reason}",
             index + 1
-        )))
+        ))
     };
-    // Both commands run, so that one failure to run Git is reported for both.
-    let [object, ancestry]: [Output; 2] = [
-        &["cat-file", "-t", history][..],
-        &["merge-base", "--is-ancestor", history, "HEAD"],
-    ]
-    .map(|arguments| {
-        Command::new(executable)
-            .current_dir(root)
-            .args(arguments)
-            .output()
-    })
-    .into_iter()
-    .collect::<std::io::Result<Vec<_>>>()
-    .map_err(|error| Error::new(format!("git: {error}")))?
-    .try_into()
-    .expect("two commands ran");
-    let kind = String::from_utf8_lossy(&object.stdout);
+    let object = git_output(root, executable, &["cat-file", "-t", commit])?;
     if !object.status.success() {
-        return fail("is not an object of the repository; give the newest commit taken from the origin, which a shallow clone may not have: fetch the full history with `git fetch --unshallow`".to_owned());
-    }
-    if kind.trim() != "commit" {
-        return fail(format!(
-            "names a {}, not a commit; give the newest commit taken from the origin",
-            kind.trim()
+        return Err(fail(
+            "is not an object of the repository; give the newest commit taken from the origin, which a shallow clone may not have: fetch the full history with `git fetch --unshallow`",
         ));
     }
-    match ancestry.status.code() {
-        Some(0) => Ok(()),
-        Some(1) => fail("is not an ancestor of HEAD, so it would leave out no commit; give the newest commit taken from the origin that the current branch has merged".to_owned()),
-        _ => Err(Error::new(format!(
-            "git merge-base failed: {}",
-            String::from_utf8_lossy(&ancestry.stderr).trim()
-        ))),
+    let kind = String::from_utf8_lossy(&object.stdout);
+    if kind.trim() != "commit" {
+        return Err(fail(&format!(
+            "names a {}, not a commit; give the newest commit taken from the origin",
+            kind.trim()
+        )));
     }
+    git_output(root, executable, &["merge-base", "--is-ancestor", commit, "HEAD"]).and_then(
+        |ancestry| match ancestry.status.code() {
+            Some(0) => Ok(()),
+            Some(1) => Err(fail(
+                "is not an ancestor of HEAD, so the current branch did not take it from the origin, and leaving out its ancestors could leave out commits that are not the origin's; give the newest commit taken from the origin that the current branch has merged",
+            )),
+            _ => Err(fail(&format!(
+                "could not be compared with HEAD: {}",
+                String::from_utf8_lossy(&ancestry.stderr).trim()
+            ))),
+        },
+    )
+}
+
+/// The output of a Git command, which fails only when Git cannot be run.
+fn git_output(root: &Path, executable: &str, arguments: &[&str]) -> Result<Output> {
+    Command::new(executable)
+        .current_dir(root)
+        .args(arguments)
+        .output()
+        .map_err(|error| Error::new(format!("git {}: {error}", arguments[0])))
 }
 
 fn run_git(root: &Path, executable: &str, arguments: &[&str], input: &str) -> Result<String> {
@@ -664,12 +664,12 @@ author = { name = "builder[bot]", email = "bot@example.com" }
         };
         repository.write(FILE_NAME, contribution(&revision, "Upstream"));
         let contributors = Contributors::load(repository.root()).unwrap();
-        assert_eq!(contributors.history(), Some(revision.as_str()));
+        assert_eq!(contributors.history_end(), Some(revision.as_str()));
         // The history is the repository's, so a bot's contribution, which is skipped, still gives it.
         repository.write(FILE_NAME, contribution(&revision, "builder[bot]"));
         let contributors = Contributors::load(repository.root()).unwrap();
         assert_eq!(contributors.repository().count(), 0);
-        assert_eq!(contributors.history(), Some(revision.as_str()));
+        assert_eq!(contributors.history_end(), Some(revision.as_str()));
 
         // Only a full object name, which cannot move, is accepted.
         for history in [
@@ -704,7 +704,7 @@ author = { name = "builder[bot]", email = "bot@example.com" }
             )
         );
 
-        // A commit that the current branch has not merged would leave nothing out.
+        // The current branch did not take a commit it has not merged from the origin, and that commit's ancestors, which it would leave out, may include commits that are not the origin's.
         assert_success(&repository.git(&["checkout", "--quiet", "-b", "side"]));
         repository.write("src/b.rs", "pub fn b() {}\n");
         let side = repository.commit(
@@ -717,17 +717,24 @@ author = { name = "builder[bot]", email = "bot@example.com" }
         assert_eq!(
             error(&side),
             format!(
-                ".contributors.toml: contribution 1: `history` {side:?} is not an ancestor of HEAD, so it would leave out no commit; give the newest commit taken from the origin that the current branch has merged"
+                ".contributors.toml: contribution 1: `history` {side:?} is not an ancestor of HEAD, so the current branch did not take it from the origin, and leaving out its ancestors could leave out commits that are not the origin's; give the newest commit taken from the origin that the current branch has merged"
             )
         );
         // Without a HEAD to compare with, Git's own error is reported.
         assert_success(&repository.git(&["checkout", "--quiet", "--orphan", "empty"]));
+        let prefix = format!(
+            ".contributors.toml: contribution 1: `history` {revision:?} could not be compared with HEAD: fatal: "
+        );
         assert!(
-            error(&revision).starts_with("git merge-base failed: fatal: "),
+            error(&revision).starts_with(&prefix),
             "{}",
             error(&revision)
         );
-        assert!(check_history(repository.root(), "missing-git-for-test", 0, &revision).is_err());
+        // Failing to run Git is reported as such.
+        let error = check_history_end(repository.root(), "missing-git-for-test", 0, &revision)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("git cat-file: "), "{error}");
 
         // One history at most, since it applies to the whole repository.
         repository.write(
