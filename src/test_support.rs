@@ -75,6 +75,24 @@ impl GitRepository {
     }
 }
 
+/// Create an executable shell script at `path`, holding `body`, for a test to run as a stand-in for Git.
+///
+/// A child process writes it, so that this process never holds it open for writing: tests spawn processes on other threads, which inherit any open handle until they exec, and Linux refuses to run a file that some process holds open for writing, with ETXTBSY, "Text file busy". The scripts go in temporary directories, so a `TMPDIR` mounted `noexec` would fail the tests that run them.
+#[cfg(unix)]
+pub fn write_script(path: &Path, body: &str) {
+    let output = Command::new("sh")
+        .args([
+            "-c",
+            "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+            "sh",
+        ])
+        .arg(path)
+        .arg(body)
+        .output()
+        .unwrap();
+    assert_success(&output);
+}
+
 pub fn assert_success(output: &Output) {
     assert!(
         output.status.success(),

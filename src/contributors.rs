@@ -453,7 +453,7 @@ fn mailmap_names(root: &Path, executable: &str, entries: &[Entry]) -> Result<Vec
         .collect())
 }
 
-// A path must name a tracked file, so that a mistyped path, or one left behind by a rename, fails instead of silently attributing nothing.
+/// A path must name a tracked file, so that a mistyped path, or one left behind by a rename, fails instead of silently attributing nothing.
 fn check_paths(root: &Path, executable: &str, entries: &[Entry]) -> Result<()> {
     if entries.iter().all(|entry| entry.paths.is_empty()) {
         return Ok(());
@@ -585,6 +585,8 @@ fn clean(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::test_support::write_script;
     use crate::test_support::{GitRepository, assert_success};
 
     #[test]
@@ -995,15 +997,15 @@ author = { name = "builder[bot]", email = "bot@example.com" }
     #[cfg(unix)]
     #[test]
     fn rejects_mailmap_output_that_does_not_match_its_contacts() {
-        use std::os::unix::fs::PermissionsExt;
         let repository = GitRepository::new();
         repository.write(
             FILE_NAME,
             "[[contribution]]\ntime = 2020-01-01\nauthor = { name = \"A\", email = \"a@example.com\" }\n",
         );
         // A stand-in for Git that answers check-mailmap with no lines.
-        let fake = repository.write("fake-git", "#!/bin/sh\ncat > /dev/null\n");
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let fake = directory.path().join("fake-git");
+        write_script(&fake, "#!/bin/sh\ncat > /dev/null\n");
         let error = Contributors::load_with_git(repository.root(), fake.to_str().unwrap())
             .unwrap_err()
             .to_string();
@@ -1016,13 +1018,11 @@ author = { name = "builder[bot]", email = "bot@example.com" }
     #[cfg(unix)]
     #[test]
     fn reports_failing_to_run_git_after_finding_the_history_end() {
-        use std::os::unix::fs::PermissionsExt;
         let repository = GitRepository::new();
         let directory = tempfile::tempdir().unwrap();
         // A stand-in for Git that says the object is a commit and then removes itself, so that Git cannot be run to compare it with HEAD.
         let fake = directory.path().join("fake-git");
-        std::fs::write(&fake, "#!/bin/sh\necho commit\nrm \"$0\"\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&fake, "#!/bin/sh\necho commit\nrm \"$0\"\n");
         let error = check_history_end(
             repository.root(),
             fake.to_str().unwrap(),
