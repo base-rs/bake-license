@@ -487,7 +487,7 @@ fn is_object_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-// `history` must name a commit that the current branch has, so that a mistyped one fails instead of silently counting the origin's commits towards `license.md`.
+/// `history` must name a commit that the current branch has, so that a mistyped one fails instead of silently counting the origin's commits towards `license.md`.
 fn check_history_end(root: &Path, executable: &str, index: usize, commit: &str) -> Result<()> {
     let fail = |reason: &str| {
         Error::new(format!(
@@ -508,18 +508,21 @@ fn check_history_end(root: &Path, executable: &str, index: usize, commit: &str) 
             kind.trim()
         )));
     }
-    git_output(root, executable, &["merge-base", "--is-ancestor", commit, "HEAD"]).and_then(
-        |ancestry| match ancestry.status.code() {
-            Some(0) => Ok(()),
-            Some(1) => Err(fail(
-                "is not an ancestor of HEAD, so the current branch did not take it from the origin, and leaving out its ancestors could leave out commits that are not the origin's; give the newest commit taken from the origin that the current branch has merged",
-            )),
-            _ => Err(fail(&format!(
-                "could not be compared with HEAD: {}",
-                String::from_utf8_lossy(&ancestry.stderr).trim()
-            ))),
-        },
-    )
+    let ancestry = git_output(
+        root,
+        executable,
+        &["merge-base", "--is-ancestor", commit, "HEAD"],
+    )?;
+    match ancestry.status.code() {
+        Some(0) => Ok(()),
+        Some(1) => Err(fail(
+            "is not an ancestor of HEAD, so the current branch did not take it from the origin, and leaving out its ancestors could leave out commits that are not the origin's; give the newest commit taken from the origin that the current branch has merged",
+        )),
+        _ => Err(fail(&format!(
+            "could not be compared with HEAD: {}",
+            String::from_utf8_lossy(&ancestry.stderr).trim()
+        ))),
+    }
 }
 
 /// The output of a Git command, which fails only when Git cannot be run.
@@ -1008,6 +1011,28 @@ author = { name = "builder[bot]", email = "bot@example.com" }
             error.contains("returned 0 line(s) for 1 contact(s)"),
             "{error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_failing_to_run_git_after_finding_the_history_end() {
+        use std::os::unix::fs::PermissionsExt;
+        let repository = GitRepository::new();
+        let directory = tempfile::tempdir().unwrap();
+        // A stand-in for Git that says the object is a commit and then removes itself, so that Git cannot be run to compare it with HEAD.
+        let fake = directory.path().join("fake-git");
+        std::fs::write(&fake, "#!/bin/sh\necho commit\nrm \"$0\"\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = check_history_end(
+            repository.root(),
+            fake.to_str().unwrap(),
+            0,
+            &"0".repeat(40),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.starts_with("git merge-base: "), "{error}");
+        assert!(!fake.exists());
     }
 
     #[test]
