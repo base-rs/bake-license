@@ -1,5 +1,11 @@
 # Releases
 
+## v0.3.1
+
+- Add the zlib License, and leave the commits of an origin's imported Git history out of `license.md`. ([#63](https://github.com/base-rs/bake-license/pull/63))
+- Update base-project to 0.2.0 and bake-cargo to 0.16.0. ([#62](https://github.com/base-rs/bake-license/pull/62))
+- Update serde to 1.0.230, replacing the yanked 1.0.229, and base-project to 0.1.20, bake-test to 0.4.3 and bake to 0.30.1. ([#61](https://github.com/base-rs/bake-license/pull/61))
+
 ## v0.3.0
 
 **Breaking changes**

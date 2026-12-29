@@ -82,6 +82,12 @@ Prepare a release with `cargo bake cargo:release:patch` (or `minor`, `major`, or
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.3.1
+
+- Add the zlib License, and leave the commits of an origin's imported Git history out of `license.md`. ([#63](https://github.com/base-rs/bake-license/pull/63))
+- Update base-project to 0.2.0 and bake-cargo to 0.16.0. ([#62](https://github.com/base-rs/bake-license/pull/62))
+- Update serde to 1.0.230, replacing the yanked 1.0.229, and base-project to 0.1.20, bake-test to 0.4.3 and bake to 0.30.1. ([#61](https://github.com/base-rs/bake-license/pull/61))
+
 ### v0.3.0
 
 **Breaking changes**
@@ -106,14 +112,6 @@ See [releases.md](releases.md) for the full release history.
 ### v0.2.11
 
 - Require `bake` 0.20 or later, instead of any 0.x version, so that Cargo resolves this crate to the same `bake` as a task package that requires `bake` 0.20.2. In a workspace whose `rust-version` is below the 1.88 that `bake` 0.20.2 declares, Cargo resolved the old requirement to `bake` 0.19.2, which declares none, and the task package failed to compile against two `bake` versions.
-
-### v0.2.10
-
-- Declare Rust 1.88 as the minimum supported version in the package's `rust-version`, so Cargo reports an older toolchain clearly and resolves dependencies that support it; `bake` 0.20's `bake-macros` uses let chains, which need Rust 1.88, one release above the Base default. The test workflow checks the package with that version.
-- Write Rust license headers that `cargo fmt` leaves unchanged, so that a release's `license:update` no longer fails `cargo fmt --check`. The header now goes first, after any shebang and before inner attributes and `//!` documentation, since `rustfmt` removes the blank lines around a comment between inner attributes; an existing header after a leading `#![...]` attribute moves to the top on the next update. As `rustfmt` does, every updated source now ends at its last line, without trailing blank lines, and with a final line ending if it had none, so a file with nothing after its header no longer ends with a blank line, and a shebang on a source's last line, without a final line ending, is no longer followed directly by the header, without a blank line between them, until the next update. A `@generated` or "do not edit" comment after inner attributes now marks a source as generated when its license header comes before them, as it did when the header followed them.
-- Read the leading inner attributes and comments with rustc's own lexer, from the `ra-ap-rustc_lexer` crate, instead of scanning their text, so that brackets, quotes and comment markers in strings, raw strings, char and byte literals, and comments, such as in `#![allow(dead_code)] // see [`, `#![a(c = '[')]` or `#![doc = r#"[ \"#]`, no longer make the update treat the rest of the source as part of the attribute, writing the new header at the end of the source, and another on every update, while keeping the old header and ignoring generated markers. The leading comments now end at an attribute that code follows on the same line, and at an attribute or block comment that rustc cannot lex, with an unterminated literal or comment or unbalanced delimiters, which is kept after the header as it was, with the rest of the source. As rustc reads them, a `////` comment is a plain comment, which can mark a source as generated, and only what Rust counts as whitespace is blank: a line holding only the left-to-right or right-to-left mark, U+200E or U+200F, is now blank, and may be removed with the old metadata around it, while a line holding a no-break space, an ideographic space, U+3000, or another Unicode space that is not whitespace in Rust is not blank: it ends the leading comments, and is kept.
-- Keep a leading byte order mark first, with the header after it, instead of writing the header before it and keeping the old header after it. Recognize `#! [...]`, with whitespace, comments or line breaks before the `[`, as an inner attribute rather than a shebang, as rustc does, and recognize indented inner attributes. Keep the license-like documentation comments that make rustc read a `#!` before such a `[` as a shebang, which it then rejects, so that the next update still reads it as one. Remove an old header after an indented inner attribute or a leading block comment, such as `/*! ... */` documentation, instead of keeping it below the new one, and look for generated markers after them.
-- Write the header after the frontmatter of a cargo script, the `---` fenced block that rustc requires to come first, after any shebang, instead of before the frontmatter, without a shebang, or between the shebang and the frontmatter, which rustc rejects, and replace an old header after the frontmatter. Frontmatter is kept first only when no whitespace comes before its opening fence on its line and a later line starts with at least as many dashes as that fence, closing it; other frontmatter is kept after the header, as before.
 
 <!-- bake-readme:releases:end -->
 
