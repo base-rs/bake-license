@@ -3,9 +3,9 @@
 
 //! Which authors are credited: people, and not bots or AI coding agents, which hold no copyright in what they write.
 
-/// Gemini CLI writes no trailer of its own, and the address some projects credit it with, `218195315+gemini-cli@users.noreply.github.com`, is a GitHub user's, which no source shows Google holds, so it is not listed.
-///
 /// The emails that AI coding agents write as a commit's author or in its `Co-authored-by` trailers, as their makers document them or their commits show them. Each is matched whole, ignoring ASCII case, after the mailmap has mapped it, so a person's own address is never matched, nor is any other `users.noreply.github.com` address, which a person's GitHub account gives.
+///
+/// Gemini CLI writes no trailer of its own, and the address some projects credit it with, `218195315+gemini-cli@users.noreply.github.com`, is a GitHub user's, which no source shows Google holds, so it is not listed.
 const AGENT_EMAILS: &[&str] = &[
     // Claude Code: "Claude Code adds `Co-Authored-By: <name> <noreply@anthropic.com>`", https://code.claude.com/docs/en/settings-reference#attribution-commit.
     "noreply@anthropic.com",
