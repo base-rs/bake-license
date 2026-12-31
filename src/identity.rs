@@ -3,22 +3,23 @@
 
 //! Which authors are credited: people, and not bots or AI coding agents, which hold no copyright in what they write.
 
+/// Gemini CLI writes no trailer of its own, and the address some projects credit it with, `218195315+gemini-cli@users.noreply.github.com`, is a GitHub user's, which no source shows Google holds, so it is not listed.
+///
 /// The emails that AI coding agents write as a commit's author or in its `Co-authored-by` trailers, as their makers document them or their commits show them. Each is matched whole, ignoring ASCII case, after the mailmap has mapped it, so a person's own address is never matched, nor is any other `users.noreply.github.com` address, which a person's GitHub account gives.
 const AGENT_EMAILS: &[&str] = &[
     // Claude Code: "Claude Code adds `Co-Authored-By: <name> <noreply@anthropic.com>`", https://code.claude.com/docs/en/settings-reference#attribution-commit.
     "noreply@anthropic.com",
     // Cursor: "Cloud Agents author and commit as `Cursor Agent <cursoragent@cursor.com>`", https://cursor.com/docs/cloud-agent/security-network, and its editor adds `Co-authored-by: Cursor <cursoragent@cursor.com>`, https://forum.cursor.com/t/177211.
     "cursoragent@cursor.com",
-    // GitHub Copilot, whose GitHub account, `Copilot`, is a bot without a `[bot]` suffix, as the GitHub API gives each of these IDs: `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`, https://github.com/github/copilot-sdk/issues/1172, and `198982749+Copilot@users.noreply.github.com`, https://github.com/google/eme_logger/blob/main/AGENT-ATTRIBUTION.md.
+    // GitHub Copilot, whose GitHub account, `Copilot`, is a bot without a `[bot]` suffix, as the GitHub API, `/user/ID`, gives each of these IDs: `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`, https://github.com/github/copilot-sdk/issues/1172; `198982749+Copilot@users.noreply.github.com`, which its coding agent, `copilot-swe-agent[bot]`, writes, https://github.com/google/eme_logger/blob/main/AGENT-ATTRIBUTION.md; and `Co-authored-by: Copilot Autofix powered by AI <175728472+Copilot@users.noreply.github.com>`, https://github.com/GiveProtocolFoundation/give-protocol-webapp/commit/d6aff1ee1687a6d8c0ab9f784183aa2f0e3a5e4a.
+    "175728472+copilot@users.noreply.github.com",
     "198982749+copilot@users.noreply.github.com",
     "223556219+copilot@users.noreply.github.com",
     // OpenAI Codex: "If `commit_attribution` is omitted, Codex uses `Codex <noreply@openai.com>`", https://github.com/openai/codex/blob/566f2cb61220342871ea63afee2322490ecc5d0e/docs/config.md#commit-attribution, and OpenAI's own commit skill uses `Codex <codex@openai.com>`, https://github.com/openai/symphony/blob/main/.codex/skills/commit/SKILL.md.
     "noreply@openai.com",
     "codex@openai.com",
-    // Gemini CLI, which Google's projects credit as `gemini-cli@users.noreply.github.com`, https://github.com/google/eme_logger/blob/main/AGENT-ATTRIBUTION.md, and their commits as `218195315+gemini-cli@users.noreply.github.com`, https://github.com/shaka-project/eme_logger/pull/111.
-    "218195315+gemini-cli@users.noreply.github.com",
-    "gemini-cli@users.noreply.github.com",
-    // Aider: `co_author_email = "noreply@aider.chat"`, https://github.com/Aider-AI/aider/blob/main/aider/repo.py.
+    // Aider: `Co-authored-by: aider (<model>) <aider@aider.chat>`, https://github.com/Aider-AI/aider/blob/main/aider/repo.py, and, before v0.85.0, `<noreply@aider.chat>`, https://github.com/Aider-AI/aider/blob/v0.84.0/aider/repo.py.
+    "aider@aider.chat",
     "noreply@aider.chat",
     // Warp: `Co-Authored-By: Warp <agent@warp.dev>`, https://github.com/warpdotdev/warp/commit/1f1ad699719fda0020d6e2a1531c8a8265e0f82e.
     "agent@warp.dev",
@@ -51,6 +52,10 @@ mod tests {
             ("Alice", Some("12345+alice@users.noreply.github.com")),
             ("Copilot", Some("copilot@users.noreply.github.com")),
             ("Claude", Some("1+claude@users.noreply.github.com")),
+            (
+                "Gemini",
+                Some("218195315+gemini-cli@users.noreply.github.com"),
+            ),
             // A name alone does not make an agent.
             ("Claude", Some("claude@example.com")),
             ("Claude", None),
@@ -80,10 +85,10 @@ mod tests {
             ("Codex", Some("noreply@openai.com")),
             ("Codex", Some("codex@openai.com")),
             (
-                "Gemini",
-                Some("218195315+gemini-cli@users.noreply.github.com"),
+                "Copilot Autofix powered by AI",
+                Some("175728472+Copilot@users.noreply.github.com"),
             ),
-            ("Gemini", Some("gemini-cli@users.noreply.github.com")),
+            ("aider (gpt-4o)", Some("aider@aider.chat")),
             ("aider (gpt-4o)", Some("noreply@aider.chat")),
             ("Warp", Some("agent@warp.dev")),
             (

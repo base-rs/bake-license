@@ -450,7 +450,7 @@ pub(crate) fn mailmap(
     }
     for (contact, line) in contacts.iter().zip(lines) {
         let (name, email) = line.rsplit_once(" <").map_or((line, ""), |(name, email)| {
-            (name, email.strip_suffix('>').unwrap_or(email))
+            (name, email.strip_suffix('>').unwrap_or(email).trim())
         });
         mapped.insert(contact.clone(), (name.to_owned(), email.to_owned()));
     }

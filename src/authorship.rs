@@ -1217,7 +1217,7 @@ mod tests {
             "Alice",
             "alice@example.com",
             "2021-01-02T03:04:05+00:00",
-            "Change.\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Bob <12345+bob@users.noreply.github.com>\nCo-authored-by: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>",
+            "Change.\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Aider <aider@aider.chat >\nCo-authored-by: Bob <12345+bob@users.noreply.github.com>\nCo-authored-by: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>",
         );
         // An agent as the author, whose co-author is a person.
         repository.write("src/lib.rs", "pub fn third() {}\n");
