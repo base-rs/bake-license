@@ -1,5 +1,17 @@
 # Releases
 
+## v0.4.0
+
+**Breaking changes**
+
+- headers and `license.md` now credit the co-authors that `Co-authored-by` trailers name, and take years in UTC, so `license:check` can fail on a default branch after upgrading until `license:update` runs. Authors and co-authors whose emails are AI coding agents' are skipped, so a header that credits one loses it at the next update; a repository that wants to credit one maps its email to another in `.mailmap`. ([#65](https://github.com/base-rs/bake-license/pull/65))
+- `license:check` in a GitHub Actions run for a pull request checks it as the squash merge onto its base branch, which the checkout must have, as `fetch-depth: 0` gives it. Write the headers it expects with `cargo bake license:update --squash-onto origin/main`. A repository that merges pull requests with merge commits or by rebasing passes `--keep-commits`, as does a pull request that imports an origin's Git history, which the check refuses to squash. ([#65](https://github.com/base-rs/bake-license/pull/65))
+- the task functions `refresh` and `verify` take the new options as parameters; a Rust caller passes `None`, and `None, false`. ([#65](https://github.com/base-rs/bake-license/pull/65))
+
+**Changes**
+
+- Credit co-authors, take years in UTC, and check a pull request as the squash merge that merging it makes. ([#65](https://github.com/base-rs/bake-license/pull/65))
+
 ## v0.3.1
 
 - Add the zlib License, and leave the commits of an origin's imported Git history out of `license.md`. ([#63](https://github.com/base-rs/bake-license/pull/63))
