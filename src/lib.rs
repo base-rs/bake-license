@@ -8,6 +8,7 @@
 //! Every file is released under the MIT License, except those `.contributors.toml` attributes to an origin under another license, which `license-<origin>.md` lists with that license's text.
 mod authorship;
 mod contributors;
+mod identity;
 mod licenses;
 mod licensing;
 mod packages;

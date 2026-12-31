@@ -63,7 +63,7 @@ pub(crate) struct Contributors {
 }
 
 impl Contributors {
-    /// Load `.contributors.toml` from the repository root, mapping authors through the repository's `.mailmap` and skipping bots, as for Git authors.
+    /// Load `.contributors.toml` from the repository root, mapping authors through the repository's `.mailmap` and skipping bots and AI coding agents, as for Git authors.
     pub(crate) fn load(root: &Path) -> Result<Self> {
         Self::load_with_git(root, "git")
     }
@@ -94,8 +94,10 @@ impl Contributors {
             contributions: entries
                 .into_iter()
                 .zip(names)
-                .filter(|(_, author)| !author.ends_with("[bot]"))
-                .map(|(entry, author)| Contribution {
+                .filter(|(_, (author, email))| {
+                    crate::identity::is_credited(author, email.as_deref())
+                })
+                .map(|(entry, (author, _))| Contribution {
                     paths: entry.paths,
                     author,
                     year: entry.year,
@@ -423,12 +425,12 @@ fn utc_year(time: &toml_edit::Datetime) -> Option<u16> {
     })
 }
 
-/// The name the repository's mailmap gives each of the `contacts`, written `Name <email>`, from `git check-mailmap`, which applies Git's own rules, as `%aN` does for commit authors.
+/// The name and email the repository's mailmap gives each of the `contacts`, written `Name <email>`, from `git check-mailmap`, which applies Git's own rules, as `%aN` and `%aE` do for commit authors.
 pub(crate) fn mailmap(
     root: &Path,
     executable: &str,
     contacts: &BTreeSet<String>,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<BTreeMap<String, (String, String)>> {
     let mut mapped = BTreeMap::new();
     if contacts.is_empty() {
         return Ok(mapped);
@@ -447,14 +449,20 @@ pub(crate) fn mailmap(
         )));
     }
     for (contact, line) in contacts.iter().zip(lines) {
-        let name = line.rsplit_once(" <").map_or(line, |(name, _)| name);
-        mapped.insert(contact.clone(), name.to_owned());
+        let (name, email) = line.rsplit_once(" <").map_or((line, ""), |(name, email)| {
+            (name, email.strip_suffix('>').unwrap_or(email))
+        });
+        mapped.insert(contact.clone(), (name.to_owned(), email.to_owned()));
     }
     Ok(mapped)
 }
 
-// Map each entry's author through the repository's mailmap. Entries without an email keep their name.
-fn mailmap_names(root: &Path, executable: &str, entries: &[Entry]) -> Result<Vec<String>> {
+// Map each entry's author, by name and email, through the repository's mailmap. Entries without an email keep their name.
+fn mailmap_names(
+    root: &Path,
+    executable: &str,
+    entries: &[Entry],
+) -> Result<Vec<(String, Option<String>)>> {
     let contacts: BTreeSet<String> = entries
         .iter()
         .filter_map(|entry| {
@@ -472,8 +480,10 @@ fn mailmap_names(root: &Path, executable: &str, entries: &[Entry]) -> Result<Vec
                 .email
                 .as_ref()
                 .and_then(|email| mapped.get(&contact(&entry.name, email)))
-                .cloned()
-                .unwrap_or_else(|| entry.name.clone())
+                .map_or_else(
+                    || (entry.name.clone(), None),
+                    |(name, email)| (name.clone(), Some(email.clone())),
+                )
         })
         .collect())
 }
@@ -648,7 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_contributions_with_paths_dates_and_mailmapped_authors_and_skips_bots() {
+    fn loads_contributions_with_paths_dates_and_mailmapped_authors_and_skips_bots_and_agents() {
         let repository = GitRepository::new();
         repository.write("src/heap.rs", "pub fn heap() {}\n");
         repository.commit(
@@ -678,6 +688,10 @@ name = "Bob"
 path = "./src/heap.rs"
 time = 2020-01-01T00:00:00
 author = { name = "builder[bot]", email = "bot@example.com" }
+
+[[contribution]]
+time = 2020-01-01
+author = { name = "Claude", email = "noreply@anthropic.com" }
 "#,
         );
 

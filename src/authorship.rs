@@ -388,9 +388,8 @@ fn parse_rust_paths(output: &[u8]) -> Result<Vec<String>> {
     Ok(rust_paths)
 }
 
-/// Each commit's hash, its author's name as the mailmap gives it, its author date as seconds since the Unix epoch, whose year is taken in UTC, so that it does not depend on the author's time zone, and the values of its `Co-authored-by` trailers, each unfolded onto one line, separated by `\x01`.
-const LOG_FORMAT: &str =
-    "--format=%H%x00%aN%x00%at%x00%(trailers:key=Co-authored-by,valueonly,unfold,separator=%x01)";
+/// Each commit's hash, its author's name and email as the mailmap gives them, its author date as seconds since the Unix epoch, whose year is taken in UTC, so that it does not depend on the author's time zone, and the values of its `Co-authored-by` trailers, each unfolded onto one line, separated by `\x01`.
+const LOG_FORMAT: &str = "--format=%H%x00%aN%x00%aE%x00%at%x00%(trailers:key=Co-authored-by,valueonly,unfold,separator=%x01)";
 
 /// The years of the authors and co-authors of the commits on `path`, or on the whole repository, from `start`, or HEAD, apart from `history_end` and its ancestors, the Git history imported from an origin, which `Contributors` has checked HEAD has.
 fn collect_with_git(
@@ -463,11 +462,12 @@ impl Years {
     }
 }
 
-/// A commit that `LOG_FORMAT` lists: its hash, its author, the year of its author date in UTC, and the values of its `Co-authored-by` trailers.
+/// A commit that `LOG_FORMAT` lists: its hash, its author's name and email, the year of its author date in UTC, and the values of its `Co-authored-by` trailers.
 #[derive(Debug, Eq, PartialEq)]
 struct Commit<'a> {
     revision: &'a str,
     author: &'a str,
+    email: &'a str,
     year: u16,
     co_authors: Vec<&'a str>,
 }
@@ -480,6 +480,7 @@ fn commits(output: &str) -> Vec<Commit<'_>> {
             let mut fields = record.split('\0');
             let revision = fields.next().unwrap_or_default();
             let author = fields.next()?;
+            let email = fields.next()?;
             let year = utc_year(fields.next()?.parse().ok()?)?;
             let co_authors = fields
                 .next()
@@ -491,6 +492,7 @@ fn commits(output: &str) -> Vec<Commit<'_>> {
             Some(Commit {
                 revision,
                 author,
+                email,
                 year,
                 co_authors,
             })
@@ -498,7 +500,7 @@ fn commits(output: &str) -> Vec<Commit<'_>> {
         .collect()
 }
 
-/// Each author and co-author of the `commits`, with the commit's year, apart from bots and empty names. Co-authors are mapped through the mailmap, as `%aN` maps authors: a `Co-authored-by` trailer gives a contact, `Name <email>`, as GitHub writes it; one without an email gives a name, kept as it is.
+/// Each author and co-author of the `commits`, with the commit's year, apart from those `identity::is_credited` leaves out: empty names, bots, and AI coding agents, by their emails. Co-authors are mapped through the mailmap, as `%aN` and `%aE` map authors: a `Co-authored-by` trailer gives a contact, `Name <email>`, as GitHub writes it; one without an email gives a name, kept as it is.
 fn credited(root: &Path, commits: &[Commit<'_>], executable: &str) -> Result<Vec<(String, u16)>> {
     let contacts: BTreeSet<String> = commits
         .iter()
@@ -509,17 +511,22 @@ fn credited(root: &Path, commits: &[Commit<'_>], executable: &str) -> Result<Vec
     let mapped = crate::contributors::mailmap(root, executable, &contacts)?;
     let mut credited = Vec::new();
     for commit in commits {
-        credited.push((commit.author.to_owned(), commit.year));
+        credited.push((commit.author, Some(commit.email), commit.year));
         for value in &commit.co_authors {
-            let name = match co_author_name(value) {
-                (_, true) => mapped[*value].clone(),
-                (name, false) => name.to_owned(),
-            };
-            credited.push((name, commit.year));
+            credited.push(match co_author_name(value) {
+                (_, true) => {
+                    let (name, email) = &mapped[*value];
+                    (name.as_str(), Some(email.as_str()), commit.year)
+                }
+                (name, false) => (name, None, commit.year),
+            });
         }
     }
-    credited.retain(|(name, _)| !name.is_empty() && !name.ends_with("[bot]"));
-    Ok(credited)
+    Ok(credited
+        .into_iter()
+        .filter(|(name, email, _)| crate::identity::is_credited(name, *email))
+        .map(|(name, _, year)| (name.to_owned(), year))
+        .collect())
 }
 
 /// The name a `Co-authored-by` value gives, before any `<`, and whether it is a contact, `Name <email>`, that the mailmap can map.
@@ -1011,12 +1018,14 @@ mod tests {
     fn reads_commits_with_their_utc_years_and_co_authors_and_credits_people_only() {
         let output = concat!(
             "short record\n",
-            "missing-date\0Alice\n",
-            "bad-date\0Bob\0soon\n",
-            "out-of-range\0Bob\0-99999999999\n",
-            "empty-author\0\01577836800\n",
-            "bot-revision\0builder[bot]\01609459200\0Carol <carol@example.com>\n",
-            "accepted-revision\0Dana\01640995200\0Erin\x01 \x01helper[bot] <bot@example.com>\x01<only@example.com>\x01Erin \n",
+            "missing-email\0Alice\n",
+            "missing-date\0Alice\0alice@example.com\n",
+            "bad-date\0Bob\0bob@example.com\0soon\n",
+            "out-of-range\0Bob\0bob@example.com\0-99999999999\n",
+            "empty-author\0\0\01577836800\n",
+            "bot-revision\0builder[bot]\0builder@example.com\01609459200\0Carol <carol@example.com>\n",
+            "agent-revision\0Claude\0noreply@anthropic.com\01609459200\0Frank <frank@example.com>\x01Claude <noreply@anthropic.com>\n",
+            "accepted-revision\0Dana\0dana@example.com\01640995200\0Erin\x01 \x01helper[bot] <bot@example.com>\x01<only@example.com>\x01Erin \n",
         );
         let commits = commits(output);
         assert_eq!(
@@ -1025,18 +1034,31 @@ mod tests {
                 Commit {
                     revision: "empty-author",
                     author: "",
+                    email: "",
                     year: 2020,
                     co_authors: Vec::new(),
                 },
                 Commit {
                     revision: "bot-revision",
                     author: "builder[bot]",
+                    email: "builder@example.com",
                     year: 2021,
                     co_authors: vec!["Carol <carol@example.com>"],
                 },
                 Commit {
+                    revision: "agent-revision",
+                    author: "Claude",
+                    email: "noreply@anthropic.com",
+                    year: 2021,
+                    co_authors: vec![
+                        "Frank <frank@example.com>",
+                        "Claude <noreply@anthropic.com>"
+                    ],
+                },
+                Commit {
                     revision: "accepted-revision",
                     author: "Dana",
+                    email: "dana@example.com",
                     year: 2022,
                     co_authors: vec![
                         "Erin",
@@ -1048,12 +1070,13 @@ mod tests {
             ]
         );
 
-        // A bot's co-author is a person, and a name without an email is kept as it is; bots, empty names, and an email alone are not.
+        // A bot's or an agent's co-author is a person, and a name without an email is kept as it is; bots, agents, by their emails, empty names, and an email alone are not.
         let repository = GitRepository::new();
         assert_eq!(
             credited(repository.root(), &commits, "git").unwrap(),
             [
                 ("Carol".to_owned(), 2021),
+                ("Frank".to_owned(), 2021),
                 ("Dana".to_owned(), 2022),
                 ("Erin".to_owned(), 2022),
                 ("Erin".to_owned(), 2022),
@@ -1174,6 +1197,78 @@ mod tests {
                 "Copyright, 2020-2022, by Alice.",
                 "Copyright, 2021, by Bob.",
                 "Copyright, 2021, by Carol Smith."
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_ai_agents_by_their_emails_after_the_mailmap() {
+        let repository = GitRepository::new();
+        repository.write("src/lib.rs", "pub fn first() {}\n");
+        commit(
+            &repository,
+            "Alice",
+            "alice@example.com",
+            "2020-01-02T03:04:05+00:00",
+        );
+        // An agent as a co-author, beside a person whose GitHub address is a `users.noreply.github.com` one.
+        repository.write("src/lib.rs", "pub fn second() {}\n");
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2021-01-02T03:04:05+00:00",
+            "Change.\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Bob <12345+bob@users.noreply.github.com>\nCo-authored-by: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>",
+        );
+        // An agent as the author, whose co-author is a person.
+        repository.write("src/lib.rs", "pub fn third() {}\n");
+        repository.commit(
+            "Cursor Agent",
+            "cursoragent@cursor.com",
+            "2022-01-02T03:04:05+00:00",
+            "Change.\n\nCo-authored-by: Carol <carol@example.com>",
+        );
+        // A person named as an agent is, with their own email, a person.
+        repository.write("src/lib.rs", "pub fn fourth() {}\n");
+        repository.commit(
+            "Claude",
+            "claude@example.com",
+            "2023-01-02T03:04:05+00:00",
+            "Change.\n\nCo-authored-by: Codex <codex@example.com>",
+        );
+        let file = || {
+            statements_of(
+                history(
+                    repository.root(),
+                    &History::commits(),
+                    Path::new("src/lib.rs"),
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(
+            file(),
+            [
+                "Copyright, 2020-2021, by Alice.",
+                "Copyright, 2021, by Bob.",
+                "Copyright, 2022, by Carol.",
+                "Copyright, 2023, by Claude.",
+                "Copyright, 2023, by Codex."
+            ]
+        );
+
+        // The emails are matched after the mailmap: a repository that maps an agent's to another address credits it, and one that maps a person's to an agent's does not.
+        repository.write(
+            ".mailmap",
+            "Claude Agent <claude-agent@example.com> <noreply@anthropic.com>\nCodex <noreply@openai.com> <codex@example.com>\n",
+        );
+        assert_eq!(
+            file(),
+            [
+                "Copyright, 2020-2021, by Alice.",
+                "Copyright, 2021, by Bob.",
+                "Copyright, 2021, by Claude Agent.",
+                "Copyright, 2022, by Carol.",
+                "Copyright, 2023, by Claude."
             ]
         );
     }
