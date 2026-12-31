@@ -159,6 +159,7 @@ fn update_with(
 ) -> Result<UpdateSummary> {
     // Load recorded contributions once; every file's lookup filters them.
     let contributors = operations.contributors(root)?;
+    history.check_history_end(root, contributors.history_end())?;
     let licensing = Licensing::new(&contributors);
     let tracked = operations.tracked_files(root)?;
     // bake-license leaves out the files under `vendor`, `target` and `.git`, so it could neither write their headers nor check their packages.
@@ -932,6 +933,32 @@ mod tests {
         );
         let error = check_squashed(&clone, "HEAD").unwrap_err().to_string();
         assert!(error.contains("shallow clone"), "{error}");
+
+        // A pull request that imports an origin's history cannot be squash-merged.
+        assert_success(&repository.git(&["branch", "target"]));
+        repository.write("src/ported.rs", "pub fn ported() {}\n");
+        let imported = repository.commit(
+            "Upstream",
+            "upstream@example.com",
+            "2021-01-02T03:04:05+00:00",
+            "Import upstream",
+        );
+        repository.write(
+            ".contributors.toml",
+            format!(
+                "[[contribution]]\npath = \"src/ported.rs\"\ntime = 2018-01-01\norigin = \"upstream\"\nlicense = \"Apache-2.0\"\nhistory = \"{imported}\"\nauthor = {{ name = \"Upstream\" }}\n"
+            ),
+        );
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2021-01-03T03:04:05+00:00",
+            "Record the origin",
+        );
+        let error = check_squashed(repository.root(), "target")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("a squash merge would leave out"), "{error}");
 
         repository.write(".contributors.toml", "not toml");
         for error in [

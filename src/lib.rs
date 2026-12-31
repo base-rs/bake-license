@@ -15,6 +15,8 @@ mod source;
 mod update;
 mod update_summary;
 
+use std::path::Path;
+
 #[cfg(test)]
 mod test_support;
 
@@ -48,7 +50,7 @@ pub fn refresh(
 ///
 /// The release hook runs `license:update`, so this check finds a missing or stale header in the pull request that introduces it rather than in the release, where a new header line would move the line numbers in compile-fail snapshots such as trybuild `.stderr` files.
 ///
-/// In a GitHub Actions run for a pull request, it checks the pull request as the squash merge onto its base branch, `origin/$GITHUB_BASE_REF`, that the merge queue makes, as `--squash-onto` does, unless `--keep-commits` is given.
+/// In a GitHub Actions run for a pull request, it checks the run's checkout, in its workspace, as the squash merge onto its base branch, `origin/$GITHUB_BASE_REF`, that merging it makes, as `--squash-onto` does, unless `--keep-commits` is given.
 #[bake::task(name = "license:check")]
 pub fn verify(
     context: &mut bake::Context,
@@ -62,7 +64,9 @@ pub fn verify(
     )]
     keep_commits: bool,
 ) -> bake::Result<String> {
-    let merge = Merge::select(squash_onto, keep_commits, |name| std::env::var(name).ok())?;
+    let merge = Merge::select(squash_onto, keep_commits, context.root(), |name| {
+        std::env::var(name).ok()
+    })?;
     let files = match &merge {
         Merge::Commits => check(context.root())?,
         Merge::Squash { onto, .. } => check_squashed(context.root(), onto)?,
@@ -110,14 +114,21 @@ impl Merge {
         )))
     }
 
-    /// The merge that `--squash-onto` or `--keep-commits` gives, or, in a GitHub Actions run for a pull request, which sets `GITHUB_BASE_REF`, a squash merge onto its base branch, as `actions/checkout` fetches it with `fetch-depth: 0`. A run for a merge group or a push checks the commits as they are, which already include the squash commit.
+    /// The merge that `--squash-onto` or `--keep-commits` gives, or, in a GitHub Actions run for a pull request, which sets `GITHUB_BASE_REF`, a squash merge onto its base branch, as `actions/checkout` fetches it with `fetch-depth: 0`, when `root` is in the run's workspace, as its checkout is, and not elsewhere, such as a test's temporary repository. A run for a merge group or a push checks the commits as they are, which already include the squash commit.
     fn select(
         squash_onto: Option<String>,
         keep_commits: bool,
+        root: &Path,
         variable: impl Fn(&str) -> Option<String>,
     ) -> bake::Result<Self> {
         let base = variable("GITHUB_BASE_REF").filter(|base| !base.is_empty());
-        let actions = variable("GITHUB_ACTIONS").is_some_and(|actions| actions == "true");
+        let checkout = variable("GITHUB_ACTIONS").is_some_and(|actions| actions == "true")
+            && variable("GITHUB_WORKSPACE").is_some_and(|workspace| {
+                match (root.canonicalize(), Path::new(&workspace).canonicalize()) {
+                    (Ok(root), Ok(workspace)) => root.starts_with(workspace),
+                    _ => false,
+                }
+            });
         match (squash_onto, keep_commits) {
             (Some(_), true) => Err(bake::Error::new(
                 "`--squash-onto` and `--keep-commits` ask for different merges; pass one",
@@ -127,7 +138,7 @@ impl Merge {
                 detected: false,
             }),
             (None, true) => Ok(Self::Commits),
-            (None, false) => Ok(match base.filter(|_| actions) {
+            (None, false) => Ok(match base.filter(|_| checkout) {
                 Some(base) => Self::Squash {
                     onto: format!("refs/remotes/origin/{base}"),
                     detected: true,
@@ -178,7 +189,7 @@ mod task_tests {
         );
 
         let mut context = Registry::new().context(repository.root());
-        let error = crate::verify(&mut context, None, true)
+        let error = crate::verify(&mut context, None, false)
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -193,7 +204,7 @@ mod task_tests {
 
         crate::refresh(&mut context, None).unwrap();
         assert_eq!(
-            crate::verify(&mut context, None, true).unwrap(),
+            crate::verify(&mut context, None, false).unwrap(),
             "License file and Rust source headers are up to date"
         );
     }
@@ -238,7 +249,7 @@ mod task_tests {
             "License file and Rust source headers are up to date for a squash merge onto `target`"
         );
         // HEAD's own commits give Bob his commit's year, 2025, and the squash merge the current year.
-        assert!(crate::verify(&mut context, None, true).is_err());
+        assert!(crate::verify(&mut context, None, false).is_err());
         assert!(
             crate::verify(&mut context, Some("target".to_owned()), true)
                 .unwrap_err()
@@ -248,47 +259,118 @@ mod task_tests {
     }
 
     #[test]
-    fn selects_a_squash_merge_for_a_github_actions_pull_request() {
-        let environment = |variables: &'static [(&'static str, &'static str)]| {
+    fn selects_a_squash_merge_for_a_github_actions_pull_request_in_its_workspace() {
+        let workspace = tempdir().unwrap();
+        let checkout = workspace.path().join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let elsewhere = tempdir().unwrap();
+        let path = workspace.path().to_str().unwrap().to_owned();
+        let environment = |variables: Vec<(&'static str, String)>| {
             move |name: &str| {
                 variables
                     .iter()
                     .find(|(variable, _)| *variable == name)
-                    .map(|(_, value)| (*value).to_owned())
+                    .map(|(_, value)| value.clone())
             }
         };
-        let pull_request = environment(&[("GITHUB_ACTIONS", "true"), ("GITHUB_BASE_REF", "main")]);
+        let pull_request = || {
+            environment(vec![
+                ("GITHUB_ACTIONS", "true".to_owned()),
+                ("GITHUB_BASE_REF", "main".to_owned()),
+                ("GITHUB_WORKSPACE", path.clone()),
+            ])
+        };
         let detected = Merge::Squash {
             onto: "refs/remotes/origin/main".to_owned(),
             detected: true,
         };
-        assert_eq!(Merge::select(None, false, pull_request).unwrap(), detected);
+        for root in [workspace.path(), &checkout] {
+            assert_eq!(
+                Merge::select(None, false, root, pull_request()).unwrap(),
+                detected
+            );
+        }
+        // Another repository, such as a test's, is checked as it is.
         assert_eq!(
-            Merge::select(None, true, pull_request).unwrap(),
+            Merge::select(None, false, elsewhere.path(), pull_request()).unwrap(),
             Merge::Commits
         );
         assert_eq!(
-            Merge::select(Some("origin/next".to_owned()), false, pull_request).unwrap(),
+            Merge::select(None, true, &checkout, pull_request()).unwrap(),
+            Merge::Commits
+        );
+        assert_eq!(
+            Merge::select(
+                Some("origin/next".to_owned()),
+                false,
+                elsewhere.path(),
+                pull_request()
+            )
+            .unwrap(),
             Merge::Squash {
                 onto: "origin/next".to_owned(),
                 detected: false
             }
         );
-        assert!(Merge::select(Some("origin/next".to_owned()), true, pull_request).is_err());
-        // A merge group, a push, or a run outside GitHub Actions, has no base branch to squash onto.
+        assert!(
+            Merge::select(
+                Some("origin/next".to_owned()),
+                true,
+                &checkout,
+                pull_request()
+            )
+            .is_err()
+        );
+        // A merge group, a push, or a run outside GitHub Actions, has no base branch to squash onto, and a workspace that does not exist holds nothing.
+        let missing = workspace
+            .path()
+            .join("missing")
+            .to_str()
+            .unwrap()
+            .to_owned();
         for variables in [
-            &[("GITHUB_ACTIONS", "true"), ("GITHUB_BASE_REF", "")][..],
-            &[("GITHUB_ACTIONS", "true")],
-            &[("GITHUB_BASE_REF", "main")],
-            &[("GITHUB_ACTIONS", "false"), ("GITHUB_BASE_REF", "main")],
-            &[],
+            vec![
+                ("GITHUB_ACTIONS", "true".to_owned()),
+                ("GITHUB_BASE_REF", String::new()),
+                ("GITHUB_WORKSPACE", path.clone()),
+            ],
+            vec![
+                ("GITHUB_ACTIONS", "true".to_owned()),
+                ("GITHUB_WORKSPACE", path.clone()),
+            ],
+            vec![
+                ("GITHUB_ACTIONS", "false".to_owned()),
+                ("GITHUB_BASE_REF", "main".to_owned()),
+                ("GITHUB_WORKSPACE", path.clone()),
+            ],
+            vec![
+                ("GITHUB_ACTIONS", "true".to_owned()),
+                ("GITHUB_BASE_REF", "main".to_owned()),
+            ],
+            vec![
+                ("GITHUB_ACTIONS", "true".to_owned()),
+                ("GITHUB_BASE_REF", "main".to_owned()),
+                ("GITHUB_WORKSPACE", missing.clone()),
+            ],
+            Vec::new(),
         ] {
+            let description = format!("{variables:?}");
             assert_eq!(
-                Merge::select(None, false, environment(variables)).unwrap(),
+                Merge::select(None, false, &checkout, environment(variables)).unwrap(),
                 Merge::Commits,
-                "{variables:?}"
+                "{description}"
             );
         }
+        assert_eq!(
+            Merge::select(
+                None,
+                false,
+                &workspace.path().join("missing"),
+                pull_request()
+            )
+            .unwrap(),
+            Merge::Commits
+        );
 
         assert_eq!(
             detected.report(&[]).unwrap(),
@@ -310,7 +392,7 @@ mod task_tests {
         assert!(crate::verify(&mut context, Some("origin/main".to_owned()), false).is_err());
         assert!(crate::refresh(&mut context, Some("origin/main".to_owned())).is_err());
 
-        assert!(crate::verify(&mut context, None, true).is_err());
+        assert!(crate::verify(&mut context, None, false).is_err());
     }
 
     #[test]

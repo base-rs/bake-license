@@ -71,7 +71,7 @@ impl History {
 
     /// The history HEAD's branch will have once it is squash-merged onto `onto`, now: the merge base's commits, then one commit by every author and co-author of HEAD's commits since then, changing the files that differ between it and HEAD.
     ///
-    /// The commits since the merge base are those of `git log BASE..HEAD`, which leaves out `onto`'s commits even when HEAD has merged them in, and the files are those of `git diff BASE HEAD`, which leaves out the files that only `onto`'s commits changed.
+    /// The commits since the merge base are those of `git log HEAD ^onto`, which leaves out `onto`'s commits even when HEAD has merged them in, and the files are those of `git diff BASE HEAD`, which leaves out the files that only `onto`'s commits changed.
     pub(crate) fn squash(root: &Path, onto: &str) -> Result<Self> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -107,7 +107,13 @@ impl History {
         let log = git_output(
             root,
             executable,
-            &["log", LOG_FORMAT, &format!("{base}..HEAD"), "--"],
+            &[
+                "log",
+                LOG_FORMAT,
+                "HEAD",
+                &format!("^{}", onto_commit.trim()),
+                "--",
+            ],
         )?;
         let authors = credited(root, &commits(&String::from_utf8_lossy(&log)), executable)?
             .into_iter()
@@ -161,6 +167,31 @@ impl History {
             }
         }
         touched
+    }
+
+    /// Fail when the squash commit would take the place of the Git history imported from an origin, which ends at `history_end`, as `.contributors.toml` gives it: HEAD has it, but the merge base does not, and a squash merge would leave it out of the branch's history.
+    pub(crate) fn check_history_end(&self, root: &Path, history_end: Option<&str>) -> Result<()> {
+        self.check_history_end_with_git(root, history_end, "git")
+    }
+
+    fn check_history_end_with_git(
+        &self,
+        root: &Path,
+        history_end: Option<&str>,
+        executable: &str,
+    ) -> Result<()> {
+        let (Some(squash), Some(history_end)) = (&self.squash, history_end) else {
+            return Ok(());
+        };
+        let output = git_command(root, executable)
+            .args(["merge-base", "--is-ancestor", history_end, &squash.base])
+            .output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(Error::new(format!(
+            "this branch brings in the Git history that `.contributors.toml` gives as an origin's `history`, {history_end}, which a squash merge would leave out of the branch it merges onto; merge it with a merge commit, and check it with `license:check --keep-commits`"
+        )))
     }
 
     pub(crate) fn is_squash(&self) -> bool {
@@ -1888,6 +1919,54 @@ mod tests {
                 "missing-git-for-test"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn a_squash_history_refuses_to_replace_imported_history() {
+        let repository = GitRepository::new();
+        repository.write("src/lib.rs", "pub fn lib() {}\n");
+        let base = commit(
+            &repository,
+            "Alice",
+            "alice@example.com",
+            "2020-01-02T03:04:05+00:00",
+        );
+        assert_success(&repository.git(&["branch", "target"]));
+        repository.write("src/ported.rs", "pub fn ported() {}\n");
+        let imported = commit(
+            &repository,
+            "Upstream",
+            "upstream@example.com",
+            "2021-01-02T03:04:05+00:00",
+        );
+        let squash = History::squash_with_git(repository.root(), "target", NOW, "git").unwrap();
+        let error = squash
+            .check_history_end(repository.root(), Some(&imported))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "this branch brings in the Git history that `.contributors.toml` gives as an origin's `history`, {imported}, which a squash merge would leave out of the branch it merges onto; merge it with a merge commit, and check it with `license:check --keep-commits`"
+            )
+        );
+        // History that the merge base has already, or none, is the branch's, whatever the squash commit does.
+        assert!(
+            squash
+                .check_history_end(repository.root(), Some(&base))
+                .is_ok()
+        );
+        assert!(squash.check_history_end(repository.root(), None).is_ok());
+        assert!(
+            History::commits()
+                .check_history_end(repository.root(), Some(&imported))
+                .is_ok()
+        );
+        assert!(
+            squash
+                .check_history_end_with_git(repository.root(), Some(&base), "missing-git-for-test")
+                .is_err()
         );
     }
 

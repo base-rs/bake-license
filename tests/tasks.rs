@@ -108,7 +108,7 @@ fn registered_check_task_reports_files_until_updated() {
     );
 
     context.call("license:update", &[]).unwrap();
-    let result = context.call("license:check", &["--keep-commits"]).unwrap();
+    let result = context.call("license:check", &[]).unwrap();
     assert_eq!(
         result.as_str(),
         Some("License file and Rust source headers are up to date")
