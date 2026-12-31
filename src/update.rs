@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use crate::authorship::{self, Copyright};
+use crate::authorship::{self, Copyright, History};
 use crate::contributors::Contributors;
 use crate::licenses;
 use crate::licensing::{self, Licensing};
@@ -24,25 +24,72 @@ use crate::UpdateSummary;
 ///
 /// Nothing is written when a package's `license` does not match its files' licenses, or an origin's license file was not written by `license:update`, or is left where its origin has no files.
 pub fn update(root: &Path) -> Result<UpdateSummary> {
-    update_with(root, &mut FileOperations)
+    update_in(root, History::commits(), &mut FileOperations)
+}
+
+/// Update as [`update`] does, for the history that HEAD's branch will have once it is squash-merged onto `onto`, such as `origin/main`, now, so that [`check_squashed`] passes.
+///
+/// The squash commit is by every author and co-author of the commits since the merge base of HEAD and `onto`, in the current year in UTC, and changes the files that differ between that base and HEAD, and those that this update changes, which become part of it.
+pub fn update_squashed(root: &Path, onto: &str) -> Result<UpdateSummary> {
+    update_in(root, History::squash(root, onto)?, &mut FileOperations)
 }
 
 /// List the files, relative to `root`, that [`update`] would change, without writing any.
 ///
 /// Authorship comes from the Git history, so a shallow clone is refused rather than checked against partial history.
 pub fn check(root: &Path) -> Result<Vec<PathBuf>> {
+    refuse_shallow(root)?;
+    changes(root, &mut History::commits())
+}
+
+/// List the files, relative to `root`, that [`update_squashed`] would change, without writing any: those whose headers the history that HEAD's branch will have once it is squash-merged onto `onto` does not give, as the check of a pull request that will be squash-merged needs.
+///
+/// A shallow clone is refused, as by [`check`], and so is a checkout without `onto`.
+pub fn check_squashed(root: &Path, onto: &str) -> Result<Vec<PathBuf>> {
+    refuse_shallow(root)?;
+    changes(root, &mut History::squash(root, onto)?)
+}
+
+fn refuse_shallow(root: &Path) -> Result<()> {
     if authorship::is_shallow(root)? {
         return Err(Error::new(
             "the license check needs the full Git history, but this is a shallow clone; fetch it with `git fetch --unshallow`, or check out with `fetch-depth: 0` in GitHub Actions",
         ));
     }
-    let mut operations = CheckOperations::default();
-    update_with(root, &mut operations)?;
-    Ok(operations
-        .changed
-        .into_iter()
-        .map(|path| path.strip_prefix(root).map(Path::to_owned).unwrap_or(path))
-        .collect())
+    Ok(())
+}
+
+fn update_in(
+    root: &Path,
+    mut history: History,
+    operations: &mut impl UpdateOperations,
+) -> Result<UpdateSummary> {
+    if history.is_squash() {
+        changes(root, &mut history)?;
+    }
+    update_with(root, &history, operations)
+}
+
+/// The files, relative to `root`, that an update from `history` would change.
+///
+/// For a squash merge, the files it changes are part of the squash commit too, so it counts them as changed by it and looks again, until it changes no other file.
+fn changes(root: &Path, history: &mut History) -> Result<Vec<PathBuf>> {
+    loop {
+        let mut operations = CheckOperations::default();
+        update_with(root, history, &mut operations)?;
+        let changed: Vec<PathBuf> = operations
+            .changed
+            .into_iter()
+            .map(|path| path.strip_prefix(root).map(Path::to_owned).unwrap_or(path))
+            .collect();
+        let paths: Vec<String> = changed
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        if !history.touch(paths.iter().map(String::as_str)) {
+            return Ok(changed);
+        }
+    }
 }
 
 trait UpdateOperations {
@@ -53,10 +100,11 @@ trait UpdateOperations {
     fn repository(
         &mut self,
         root: &Path,
+        history: &History,
         contributors: &Contributors,
         excluded: &BTreeSet<String>,
     ) -> Result<Vec<Copyright>> {
-        authorship::repository(root, contributors, excluded)
+        authorship::repository(root, history, contributors, excluded)
     }
 
     fn rust_files(&mut self, root: &Path) -> Result<Vec<String>> {
@@ -67,8 +115,8 @@ trait UpdateOperations {
         authorship::tracked_files(root)
     }
 
-    fn history(&mut self, root: &Path, path: &Path) -> Result<Vec<Copyright>> {
-        authorship::history(root, path)
+    fn history(&mut self, root: &Path, history: &History, path: &Path) -> Result<Vec<Copyright>> {
+        authorship::history(root, history, path)
     }
 
     fn read_file(&mut self, path: &Path) -> Result<String> {
@@ -104,9 +152,14 @@ impl UpdateOperations for CheckOperations {
     }
 }
 
-fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<UpdateSummary> {
+fn update_with(
+    root: &Path,
+    history: &History,
+    operations: &mut impl UpdateOperations,
+) -> Result<UpdateSummary> {
     // Load recorded contributions once; every file's lookup filters them.
     let contributors = operations.contributors(root)?;
+    history.check_history_end(root, contributors.history_end())?;
     let licensing = Licensing::new(&contributors);
     let tracked = operations.tracked_files(root)?;
     // bake-license leaves out the files under `vendor`, `target` and `.git`, so it could neither write their headers nor check their packages.
@@ -148,6 +201,7 @@ fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<Up
     // Each file's Git history, found once, for its own header and for the license files that cover it.
     let mut copyrights = FileCopyrights {
         root,
+        history,
         found: HashMap::new(),
     };
 
@@ -177,7 +231,7 @@ fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<Up
     }
 
     let repository_copyrights =
-        operations.repository(root, &contributors, &licensing.origin_files())?;
+        operations.repository(root, history, &contributors, &licensing.origin_files())?;
     let mut summary = UpdateSummary::default();
 
     let license_path = root.join("license.md");
@@ -244,6 +298,7 @@ fn update_with(root: &Path, operations: &mut impl UpdateOperations) -> Result<Up
 /// Each file's Git history, found once, since a file an origin's license files cover is listed at the root and in its package, and its Rust header needs it too.
 struct FileCopyrights<'a> {
     root: &'a Path,
+    history: &'a History,
     found: HashMap<String, Vec<Copyright>>,
 }
 
@@ -256,7 +311,7 @@ impl FileCopyrights<'_> {
         if let Some(copyrights) = self.found.get(path) {
             return Ok(copyrights.clone());
         }
-        let copyrights = operations.history(self.root, Path::new(path))?;
+        let copyrights = operations.history(self.root, self.history, Path::new(path))?;
         self.found.insert(path.to_owned(), copyrights.clone());
         Ok(copyrights)
     }
@@ -447,6 +502,7 @@ mod tests {
         fn repository(
             &mut self,
             _root: &Path,
+            _history: &History,
             _contributors: &Contributors,
             _excluded: &BTreeSet<String>,
         ) -> Result<Vec<Copyright>> {
@@ -468,7 +524,12 @@ mod tests {
             }
         }
 
-        fn history(&mut self, _root: &Path, _path: &Path) -> Result<Vec<Copyright>> {
+        fn history(
+            &mut self,
+            _root: &Path,
+            _history: &History,
+            _path: &Path,
+        ) -> Result<Vec<Copyright>> {
             self.error("file")?;
             Ok(vec![Copyright::new(2024, 2024, "Alice")])
         }
@@ -753,6 +814,164 @@ mod tests {
         assert!(check(repository.root()).unwrap().is_empty());
     }
 
+    /// A Git date for the current time, in UTC.
+    fn now() -> String {
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        format!("{seconds} +0000")
+    }
+
+    #[test]
+    fn updates_and_checks_a_pull_request_as_the_squash_merge_onto_its_branch() {
+        let repository = GitRepository::new();
+        repository.write("src/lib.rs", "pub fn lib() {}\n");
+        repository.write("src/stale.rs", "pub fn stale() {}\n");
+        repository.write("src/other.rs", "pub fn other() {}\n");
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2020-01-02T03:04:05+00:00",
+            "Add sources",
+        );
+        update(repository.root()).unwrap();
+        // A header that is out of date on the branch, which the pull request did not change.
+        repository.write("src/stale.rs", "pub fn stale() {}\n");
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2020-01-03T03:04:05+00:00",
+            "Add headers",
+        );
+        assert_success(&repository.git(&["branch", "target"]));
+        assert_success(&repository.git(&["checkout", "--quiet", "-b", "feature"]));
+        repository.write("src/lib.rs", "// Released under the MIT License.\n// Copyright, 2020, by Alice.\n\npub fn changed() {}\n");
+        repository.commit(
+            "Bob",
+            "bob@example.com",
+            "2021-01-02T03:04:05+00:00",
+            "Change the library.\n\nCo-authored-by: Dana <dana@example.com>",
+        );
+
+        // HEAD's own commits give Bob and Dana their commit's year, and leave the stale header to the branch.
+        assert_eq!(
+            check(repository.root()).unwrap(),
+            [
+                PathBuf::from("license.md"),
+                PathBuf::from("src/lib.rs"),
+                PathBuf::from("src/stale.rs")
+            ]
+        );
+        // The squash commit changes the files the update changes, so the stale header has its authors too.
+        assert_eq!(
+            check_squashed(repository.root(), "target").unwrap(),
+            [
+                PathBuf::from("license.md"),
+                PathBuf::from("src/lib.rs"),
+                PathBuf::from("src/stale.rs")
+            ]
+        );
+        update_squashed(repository.root(), "target").unwrap();
+        assert!(
+            check_squashed(repository.root(), "target")
+                .unwrap()
+                .is_empty()
+        );
+        let stale = fs::read_to_string(repository.root().join("src/stale.rs")).unwrap();
+        assert!(stale.contains("by Bob.\n"), "{stale}");
+        assert!(stale.contains("by Dana.\n"), "{stale}");
+        assert!(!stale.contains("2021"), "{stale}");
+        let other = fs::read_to_string(repository.root().join("src/other.rs")).unwrap();
+        assert!(!other.contains("Bob"), "{other}");
+
+        // Committed, as the pull request's last commit, and then squash-merged, the headers are those of the branch's history.
+        repository.commit("Bob", "bob@example.com", &now(), "Update license headers");
+        assert!(
+            check_squashed(repository.root(), "target")
+                .unwrap()
+                .is_empty()
+        );
+        assert_success(&repository.git(&["checkout", "--quiet", "target"]));
+        assert_success(&repository.git(&["merge", "--quiet", "--squash", "feature"]));
+        repository.commit(
+            "Bob",
+            "bob@example.com",
+            &now(),
+            "Change the library.\n\nCo-authored-by: Dana <dana@example.com>",
+        );
+        assert!(check(repository.root()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_squash_update_or_check_reports_a_missing_branch_shallow_clones_and_failures() {
+        let repository = GitRepository::new();
+        repository.write("src/lib.rs", "pub fn lib() {}\n");
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2020-01-02T03:04:05+00:00",
+            "Add source",
+        );
+        for error in [
+            check_squashed(repository.root(), "origin/main").unwrap_err(),
+            update_squashed(repository.root(), "origin/main").unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("names no commit"), "{error}");
+        }
+
+        let directory = tempdir().unwrap();
+        assert!(check_squashed(directory.path(), "HEAD").is_err());
+        let clone = directory.path().join("clone");
+        let source = format!("file://{}", repository.root().display());
+        assert_success(
+            &std::process::Command::new("git")
+                .args(["clone", "--quiet", "--depth", "1", &source])
+                .arg(&clone)
+                .output()
+                .unwrap(),
+        );
+        let error = check_squashed(&clone, "HEAD").unwrap_err().to_string();
+        assert!(error.contains("shallow clone"), "{error}");
+
+        // A pull request that imports an origin's history cannot be squash-merged.
+        assert_success(&repository.git(&["branch", "target"]));
+        repository.write("src/ported.rs", "pub fn ported() {}\n");
+        let imported = repository.commit(
+            "Upstream",
+            "upstream@example.com",
+            "2021-01-02T03:04:05+00:00",
+            "Import upstream",
+        );
+        repository.write(
+            ".contributors.toml",
+            format!(
+                "[[contribution]]\npath = \"src/ported.rs\"\ntime = 2018-01-01\norigin = \"upstream\"\nlicense = \"Apache-2.0\"\nhistory = \"{imported}\"\nauthor = {{ name = \"Upstream\" }}\n"
+            ),
+        );
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2021-01-03T03:04:05+00:00",
+            "Record the origin",
+        );
+        let error = check_squashed(repository.root(), "target")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("a squash merge would leave out"), "{error}");
+
+        repository.write(".contributors.toml", "not toml");
+        for error in [
+            check_squashed(repository.root(), "HEAD").unwrap_err(),
+            update_squashed(repository.root(), "HEAD").unwrap_err(),
+        ] {
+            assert!(
+                error.to_string().starts_with(".contributors.toml"),
+                "{error}"
+            );
+        }
+    }
+
     #[test]
     fn check_refuses_shallow_clones_and_reports_unreadable_files() {
         let repository = GitRepository::new();
@@ -922,13 +1141,14 @@ mod tests {
             }
 
             let mut operations = FailingOperations { failure };
-            let error = update_with(directory.path(), &mut operations).unwrap_err();
+            let error =
+                update_with(directory.path(), &History::commits(), &mut operations).unwrap_err();
             assert!(error.to_string().contains(failure), "{failure}: {error}");
         }
 
         let directory = tempdir().unwrap();
         let mut operations = FailingOperations { failure: "unused" };
-        assert!(update_with(directory.path(), &mut operations).is_ok());
+        assert!(update_with(directory.path(), &History::commits(), &mut operations).is_ok());
         assert!(
             operations
                 .replace_if_changed(&directory.path().join("other.md"), "content")
@@ -1446,13 +1666,19 @@ mod tests {
         struct FailingFile;
 
         impl UpdateOperations for FailingFile {
-            fn history(&mut self, _root: &Path, _path: &Path) -> Result<Vec<Copyright>> {
+            fn history(
+                &mut self,
+                _root: &Path,
+                _history: &History,
+                _path: &Path,
+            ) -> Result<Vec<Copyright>> {
                 Err(Error::new("injected file failure"))
             }
         }
 
         let repository = ported_repository();
-        let error = update_with(repository.root(), &mut FailingFile).unwrap_err();
+        let error =
+            update_with(repository.root(), &History::commits(), &mut FailingFile).unwrap_err();
         assert_eq!(error.to_string(), "injected file failure");
     }
 
@@ -1470,7 +1696,8 @@ mod tests {
         }
 
         let repository = ported_repository();
-        let error = update_with(repository.root(), &mut FailingDocument).unwrap_err();
+        let error =
+            update_with(repository.root(), &History::commits(), &mut FailingDocument).unwrap_err();
         assert_eq!(error.to_string(), "injected document failure");
     }
 

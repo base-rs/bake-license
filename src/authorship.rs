@@ -4,7 +4,7 @@
 use crate::contributors::{Contribution, Contributors};
 use bake::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -48,16 +48,213 @@ impl Copyright {
     }
 }
 
+/// The Git history that copyright lines come from: the commits of HEAD, or, for a pull request that will be squash-merged, the history that its branch will have once it is.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct History {
+    squash: Option<Squash>,
+}
+
+/// A pull request's commits as the one commit a squash merge makes of them, after the merge base of HEAD with the branch it merges onto: by every author and co-author of the commits since that base, in the year it is made, changing what HEAD changes from the base.
+#[derive(Clone, Debug)]
+struct Squash {
+    base: String,
+    authors: BTreeSet<String>,
+    year: u16,
+    changes: Vec<Change>,
+}
+
+impl History {
+    /// The history of HEAD's own commits, as a merge commit or a rebase keeps them.
+    pub(crate) fn commits() -> Self {
+        Self::default()
+    }
+
+    /// The history HEAD's branch will have once it is squash-merged onto `onto`, now: the merge base's commits, then one commit by every author and co-author of HEAD's commits since then, changing the files that differ between it and HEAD.
+    ///
+    /// The commits since the merge base are those of `git log HEAD ^onto`, which leaves out `onto`'s commits even when HEAD has merged them in, and the files are those of `git diff BASE HEAD`, which leaves out the files that only `onto`'s commits changed.
+    pub(crate) fn squash(root: &Path, onto: &str) -> Result<Self> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        Self::squash_with_git(root, onto, now.try_into().unwrap_or(i64::MAX), "git")
+    }
+
+    fn squash_with_git(root: &Path, onto: &str, now: i64, executable: &str) -> Result<Self> {
+        let onto_commit = git_output(
+            root,
+            executable,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("{onto}^{{commit}}"),
+            ],
+        )
+        .map_err(|_| {
+            Error::new(format!(
+                "the license check of a squash merge onto `{onto}` needs that branch, but it names no commit here; fetch it, or check out with `fetch-depth: 0` in GitHub Actions, which fetches every branch"
+            ))
+        })?;
+        let onto_commit = String::from_utf8_lossy(&onto_commit);
+        let base = git_output(
+            root,
+            executable,
+            &["merge-base", "HEAD", onto_commit.trim()],
+        )?;
+        let base = String::from_utf8_lossy(&base).trim().to_owned();
+
+        let log = git_output(
+            root,
+            executable,
+            &[
+                "log",
+                LOG_FORMAT,
+                "HEAD",
+                &format!("^{}", onto_commit.trim()),
+                "--",
+            ],
+        )?;
+        let authors = credited(root, &commits(&String::from_utf8_lossy(&log)), executable)?
+            .into_iter()
+            .map(|(author, _)| author)
+            .collect();
+
+        // Renames as `git log --follow` finds them, and so as it will find them in the squash commit; listed as `git log` lists a commit's changes, after its hash.
+        let mut listed = b"\x01\0".to_vec();
+        listed.extend(git_output(
+            root,
+            executable,
+            &[
+                "diff",
+                "--find-renames",
+                "--name-status",
+                "-z",
+                &base,
+                "HEAD",
+                "--",
+            ],
+        )?);
+        let changes = commits_with_changes(&listed)
+            .into_iter()
+            .flat_map(|(_, changes)| changes)
+            .collect();
+
+        Ok(Self {
+            squash: Some(Squash {
+                base,
+                authors,
+                year: utc_year(now).unwrap_or(u16::MAX),
+                changes,
+            }),
+        })
+    }
+
+    /// Count `paths` as changed by the squash commit too, as the update that writes them makes them part of it. A history of HEAD's own commits is left as it is.
+    pub(crate) fn touch<'a>(&mut self, paths: impl IntoIterator<Item = &'a str>) -> bool {
+        let Some(squash) = &mut self.squash else {
+            return false;
+        };
+        let mut touched = false;
+        for path in paths {
+            if squash.change(path).is_none() {
+                squash.changes.push(Change {
+                    status: b'M',
+                    path: path.as_bytes().to_vec(),
+                    from: None,
+                });
+                touched = true;
+            }
+        }
+        touched
+    }
+
+    /// Fail when the squash commit would take the place of the Git history imported from an origin, which ends at `history_end`, as `.contributors.toml` gives it: HEAD has it, but the merge base does not, and a squash merge would leave it out of the branch's history.
+    pub(crate) fn check_history_end(&self, root: &Path, history_end: Option<&str>) -> Result<()> {
+        self.check_history_end_with_git(root, history_end, "git")
+    }
+
+    fn check_history_end_with_git(
+        &self,
+        root: &Path,
+        history_end: Option<&str>,
+        executable: &str,
+    ) -> Result<()> {
+        let (Some(squash), Some(history_end)) = (&self.squash, history_end) else {
+            return Ok(());
+        };
+        let output = git_command(root, executable)
+            .args(["merge-base", "--is-ancestor", history_end, &squash.base])
+            .output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(Error::new(format!(
+            "this branch brings in the Git history that `.contributors.toml` gives as an origin's `history`, {history_end}, which a squash merge would leave out of the branch it merges onto; merge it with a merge commit, and check it with `license:check --keep-commits`"
+        )))
+    }
+
+    pub(crate) fn is_squash(&self) -> bool {
+        self.squash.is_some()
+    }
+
+    /// The revision whose history precedes the squash commit, or `None` for HEAD's.
+    fn start(&self) -> Option<&str> {
+        self.squash.as_ref().map(|squash| squash.base.as_str())
+    }
+}
+
+impl Squash {
+    fn change(&self, path: &str) -> Option<&Change> {
+        self.changes
+            .iter()
+            .find(|change| change.path == path.as_bytes())
+    }
+
+    /// The name `path` had at the merge base, as the squash commit's rename shows it, or `None` when the squash commit adds it, so its history, as the origin's files are followed, starts there.
+    fn base_name(&self, path: &str) -> Option<String> {
+        match self.change(path) {
+            Some(Change {
+                status: b'R',
+                from: Some(from),
+                ..
+            }) => Some(String::from_utf8_lossy(from).into_owned()),
+            Some(Change { status: b'A', .. }) => None,
+            _ => Some(path.to_owned()),
+        }
+    }
+}
+
 /// The copyright of the repository's MIT work: its Git history, apart from commits that only change the `excluded` files, and every recorded contribution without an origin.
 ///
 /// `excluded` are the files that come from another origin, by their current names. A commit is left out when it changed only such files, by the names they had then, which `git log --follow` finds through their renames, back to the commit that added each, or copied it from another file: a commit that changed one before it was renamed, or renamed it, does not count, while one that changed the file it was copied from, or an earlier file of the same name, still does. They are under another license, whose authors are not holders of the MIT License's copyright for them; the origin's contributions are listed in its own license file. A contribution without an origin is MIT work, even in such a file, such as MIT code ported into it from a third project, so it is listed here, with the MIT License's permission notice, which its license requires copies to keep.
 pub(crate) fn repository(
     root: &Path,
+    history: &History,
     contributors: &Contributors,
     excluded: &BTreeSet<String>,
 ) -> Result<Vec<Copyright>> {
-    let skipped = origin_only_revisions(root, excluded, "git")?;
-    let mut years = collect_with_git(root, None, contributors.history_end(), &skipped, "git")?;
+    let skipped = origin_only_revisions(root, history, excluded, "git")?;
+    let mut years = collect_with_git(
+        root,
+        None,
+        history.start(),
+        contributors.history_end(),
+        &skipped,
+        "git",
+    )?;
+    if let Some(squash) = &history.squash {
+        // As `git log -- .` lists only commits that change something, and the origin-only ones are left out.
+        let origin_only = squash
+            .changes
+            .iter()
+            .all(|change| excluded.iter().any(|path| change.path == path.as_bytes()));
+        if !origin_only {
+            for author in &squash.authors {
+                years.add(author, squash.year);
+            }
+        }
+    }
     for contribution in contributors.repository() {
         if contribution.origin().is_none() {
             years.add(contribution.author(), contribution.year());
@@ -77,8 +274,46 @@ pub(crate) fn merge<'a>(copyrights: impl IntoIterator<Item = &'a Copyright>) -> 
 }
 
 /// A file's Git history, following renames; its header adds the recorded contributions naming it.
-pub(crate) fn history(root: &Path, path: &Path) -> Result<Vec<Copyright>> {
-    Ok(collect_with_git(root, Some(path), None, &HashSet::new(), "git")?.into_copyrights())
+///
+/// For a squash merge, the squash commit counts when it changes the file, and the history before it is that of the name the file had at the merge base, which a rename in it gives.
+pub(crate) fn history(root: &Path, history: &History, path: &Path) -> Result<Vec<Copyright>> {
+    history_with_git(root, history, path, "git")
+}
+
+fn history_with_git(
+    root: &Path,
+    history: &History,
+    path: &Path,
+    executable: &str,
+) -> Result<Vec<Copyright>> {
+    let Some(squash) = &history.squash else {
+        return Ok(
+            collect_with_git(root, Some(path), None, None, &HashSet::new(), executable)?
+                .into_copyrights(),
+        );
+    };
+    let name = path.to_string_lossy();
+    // The name it had at the merge base, from which `git log --follow` will go on past the squash commit's rename; a file it adds may still have an earlier file of the same name.
+    let earlier = match squash.change(&name) {
+        Some(Change {
+            from: Some(from), ..
+        }) => PathBuf::from(String::from_utf8_lossy(from).into_owned()),
+        _ => path.to_owned(),
+    };
+    let mut years = collect_with_git(
+        root,
+        Some(&earlier),
+        Some(&squash.base),
+        None,
+        &HashSet::new(),
+        executable,
+    )?;
+    if squash.change(&name).is_some() {
+        for author in &squash.authors {
+            years.add(author, squash.year);
+        }
+    }
+    Ok(years.into_copyrights())
 }
 
 /// Whether `root` is a shallow clone, whose history, and so its authorship, is incomplete.
@@ -153,22 +388,29 @@ fn parse_rust_paths(output: &[u8]) -> Result<Vec<String>> {
     Ok(rust_paths)
 }
 
-/// The years of the authors of the commits on `path`, or on the whole repository, apart from `history_end` and its ancestors, the Git history imported from an origin, which `Contributors` has checked HEAD has.
+/// Each commit's hash, its author's name and email as the mailmap gives them, its author date as seconds since the Unix epoch, whose year is taken in UTC, so that it does not depend on the author's time zone, and the values of its `Co-authored-by` trailers, each unfolded onto one line, separated by `\x01`.
+const LOG_FORMAT: &str = "--format=%H%x00%aN%x00%aE%x00%at%x00%(trailers:key=Co-authored-by,valueonly,unfold,separator=%x01)";
+
+/// The years of the authors and co-authors of the commits on `path`, or on the whole repository, from `start`, or HEAD, apart from `history_end` and its ancestors, the Git history imported from an origin, which `Contributors` has checked HEAD has.
 fn collect_with_git(
     root: &Path,
     path: Option<&Path>,
+    start: Option<&str>,
     history_end: Option<&str>,
     skipped: &HashSet<String>,
     executable: &str,
 ) -> Result<Years> {
     let ignored = ignored_revisions(root)?;
     let mut command = git_command(root, executable);
-    command.args(["log", "--format=%H%x00%aN%x00%aI"]);
+    command.args(["log", LOG_FORMAT]);
     if path.is_some() {
         command.arg("--follow");
     }
+    if start.is_some() || history_end.is_some() {
+        command.arg(start.unwrap_or("HEAD"));
+    }
     if let Some(history_end) = history_end {
-        command.args(["HEAD", &format!("^{history_end}")]);
+        command.arg(format!("^{history_end}"));
     }
     command
         .arg("--")
@@ -177,7 +419,21 @@ fn collect_with_git(
     let output = command.output()?;
     ensure_success(&output.status, &output.stderr, "git log")?;
 
-    Ok(parse_git_log(&output.stdout, &ignored, skipped))
+    let output = String::from_utf8_lossy(&output.stdout);
+    let commits: Vec<Commit<'_>> = commits(&output)
+        .into_iter()
+        .filter(|commit| {
+            !skipped.contains(commit.revision)
+                && !ignored
+                    .iter()
+                    .any(|ignored_revision| commit.revision.starts_with(ignored_revision))
+        })
+        .collect();
+    let mut years = Years::default();
+    for (author, year) in credited(root, &commits, executable)? {
+        years.add(&author, year);
+    }
+    Ok(years)
 }
 
 /// Each author's first and last year of contribution.
@@ -206,43 +462,99 @@ impl Years {
     }
 }
 
-/// The years of each author of the commits in `git log` output, apart from bots, the `ignored` revisions, which may be abbreviated, as `.git-blame-ignore-revs` may write them, and the `skipped` ones, by their full hashes.
-fn parse_git_log(output: &[u8], ignored: &HashSet<String>, skipped: &HashSet<String>) -> Years {
-    let output = String::from_utf8_lossy(output);
-    let mut years = Years::default();
+/// A commit that `LOG_FORMAT` lists: its hash, its author's name and email, the year of its author date in UTC, and the values of its `Co-authored-by` trailers.
+#[derive(Debug, Eq, PartialEq)]
+struct Commit<'a> {
+    revision: &'a str,
+    author: &'a str,
+    email: &'a str,
+    year: u16,
+    co_authors: Vec<&'a str>,
+}
 
-    for record in output.lines().filter(|line| !line.is_empty()) {
-        let mut fields = record.split('\0');
-        let revision = fields.next().unwrap_or_default();
-        let Some(author) = fields.next() else {
-            continue;
-        };
-        let Some(date) = fields.next() else {
-            continue;
-        };
+/// The commits of `git log` output in `LOG_FORMAT`, leaving out records without an author or a valid date.
+fn commits(output: &str) -> Vec<Commit<'_>> {
+    output
+        .lines()
+        .filter_map(|record| {
+            let mut fields = record.split('\0');
+            let revision = fields.next().unwrap_or_default();
+            let author = fields.next()?;
+            let email = fields.next()?;
+            let year = utc_year(fields.next()?.parse().ok()?)?;
+            let co_authors = fields
+                .next()
+                .unwrap_or_default()
+                .split('\x01')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .collect();
+            Some(Commit {
+                revision,
+                author,
+                email,
+                year,
+                co_authors,
+            })
+        })
+        .collect()
+}
 
-        if skipped.contains(revision)
-            || ignored
-                .iter()
-                .any(|ignored_revision| revision.starts_with(ignored_revision))
-            || author.ends_with("[bot]")
-            || author.is_empty()
-        {
-            continue;
+/// Each author and co-author of the `commits`, with the commit's year, apart from those `identity::is_credited` leaves out: empty names, bots, and AI coding agents, by their emails. Co-authors are mapped through the mailmap, as `%aN` and `%aE` map authors: a `Co-authored-by` trailer gives a contact, `Name <email>`, as GitHub writes it; one without an email gives a name, kept as it is.
+fn credited(root: &Path, commits: &[Commit<'_>], executable: &str) -> Result<Vec<(String, u16)>> {
+    let contacts: BTreeSet<String> = commits
+        .iter()
+        .flat_map(|commit| commit.co_authors.iter())
+        .filter(|value| co_author_name(value).1)
+        .map(|value| (*value).to_owned())
+        .collect();
+    let mapped = crate::contributors::mailmap(root, executable, &contacts)?;
+    let mut credited = Vec::new();
+    for commit in commits {
+        credited.push((commit.author, Some(commit.email), commit.year));
+        for value in &commit.co_authors {
+            credited.push(match co_author_name(value) {
+                (_, true) => {
+                    let (name, email) = &mapped[*value];
+                    (name.as_str(), Some(email.as_str()), commit.year)
+                }
+                (name, false) => (name, None, commit.year),
+            });
         }
-
-        let Some(year) = date.get(..4).and_then(|year| year.parse::<u16>().ok()) else {
-            continue;
-        };
-
-        years.add(author, year);
     }
+    Ok(credited
+        .into_iter()
+        .filter(|(name, email, _)| crate::identity::is_credited(name, *email))
+        .map(|(name, _, year)| (name.to_owned(), year))
+        .collect())
+}
 
-    years
+/// The name a `Co-authored-by` value gives, before any `<`, and whether it is a contact, `Name <email>`, that the mailmap can map.
+fn co_author_name(value: &str) -> (&str, bool) {
+    let name = value.split('<').next().unwrap_or_default().trim();
+    (
+        name,
+        !name.is_empty() && value.contains('<') && value.ends_with('>'),
+    )
+}
+
+/// The year in UTC, in the proleptic Gregorian calendar, of a time in seconds since the Unix epoch, or `None` outside the years a `u16` holds.
+fn utc_year(seconds: i64) -> Option<u16> {
+    // Howard Hinnant's `civil_from_days`, counting from 0000-03-01, so that a leap day ends its year.
+    let days = seconds.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    // Months from March, so that January and February, from 10, belong to the next year.
+    let month = (5 * day_of_year + 2) / 153;
+    let year = era * 400 + year_of_era + i64::from(month >= 10);
+    u16::try_from(year).ok()
 }
 
 /// A change that `--name-status -z` lists: its status letter, its path, and, for a rename or copy, the path it came from.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Change {
     status: u8,
     path: Vec<u8>,
@@ -284,10 +596,11 @@ fn commits_with_changes(output: &[u8]) -> Vec<(String, Vec<Change>)> {
 /// The commits that changed only the `excluded` files, by the names they had then, which `license.md` leaves out.
 fn origin_only_revisions(
     root: &Path,
+    history: &History,
     excluded: &BTreeSet<String>,
     executable: &str,
 ) -> Result<HashSet<String>> {
-    let lineage = origin_lineage(root, excluded, executable)?;
+    let lineage = origin_lineage(root, history, excluded, executable)?;
     lineage_only_revisions(root, &lineage, executable)
 }
 
@@ -297,18 +610,27 @@ type Lineage = BTreeMap<String, Vec<(Vec<u8>, bool)>>;
 /// The paths each commit changed in the history of the `excluded` files, by the names they had in it, as `git log --follow` follows them: for a rename, the new name, and the old one as a deletion.
 ///
 /// A file's history ends at the commit that added it, or copied it from another file, whose earlier history is that file's, as is that of an earlier file of the same name, which `--follow` would go on to.
-fn origin_lineage(root: &Path, excluded: &BTreeSet<String>, executable: &str) -> Result<Lineage> {
+///
+/// For a squash merge, the history before the squash commit is that of the name each file had at the merge base, and ends at the squash commit for one it adds.
+fn origin_lineage(
+    root: &Path,
+    history: &History,
+    excluded: &BTreeSet<String>,
+    executable: &str,
+) -> Result<Lineage> {
     let mut lineage = Lineage::new();
     for path in excluded {
+        let path = match &history.squash {
+            Some(squash) => match squash.base_name(path) {
+                Some(path) => path,
+                None => continue,
+            },
+            None => path.clone(),
+        };
         let output = git_command(root, executable)
-            .args([
-                "log",
-                "--follow",
-                "--name-status",
-                "-z",
-                "--format=%x01%H",
-                "--",
-            ])
+            .args(["log", "--follow", "--name-status", "-z", "--format=%x01%H"])
+            .args(history.start())
+            .arg("--")
             .arg(format!(":(literal){path}"))
             .output()?;
         ensure_success(&output.status, &output.stderr, "git log")?;
@@ -406,6 +728,17 @@ fn git_command(root: &Path, executable: &str) -> Command {
     command
 }
 
+/// The output of a Git command in `root`, failing, with its error, when it does.
+fn git_output(root: &Path, executable: &str, arguments: &[&str]) -> Result<Vec<u8>> {
+    let output = git_command(root, executable).args(arguments).output()?;
+    ensure_success(
+        &output.status,
+        &output.stderr,
+        &format!("git {}", arguments[0]),
+    )?;
+    Ok(output.stdout)
+}
+
 fn ensure_success(status: &std::process::ExitStatus, stderr: &[u8], operation: &str) -> Result<()> {
     if status.success() {
         return Ok(());
@@ -481,6 +814,7 @@ mod tests {
 
         let copyrights = super::repository(
             repository.root(),
+            &History::commits(),
             &Contributors::default(),
             &BTreeSet::new(),
         )
@@ -515,7 +849,12 @@ mod tests {
             "2024-03-04T05:06:07+00:00",
         );
 
-        let copyrights = history(repository.root(), Path::new("src/new.rs")).unwrap();
+        let copyrights = history(
+            repository.root(),
+            &History::commits(),
+            Path::new("src/new.rs"),
+        )
+        .unwrap();
         assert_eq!(
             copyrights
                 .iter()
@@ -595,16 +934,39 @@ mod tests {
     #[test]
     fn reports_git_and_ignore_file_failures() {
         let directory = tempfile::tempdir().unwrap();
-        assert!(repository(directory.path(), &Contributors::default(), &BTreeSet::new()).is_err());
+        assert!(
+            repository(
+                directory.path(),
+                &History::commits(),
+                &Contributors::default(),
+                &BTreeSet::new()
+            )
+            .is_err()
+        );
         assert!(rust_files(directory.path()).is_err());
         assert!(rust_files_with_git(directory.path(), "missing-git-for-test").is_err());
         assert!(tracked_files(directory.path()).is_err());
-        assert!(history(directory.path(), Path::new("src/lib.rs")).is_err());
+        assert!(
+            history(
+                directory.path(),
+                &History::commits(),
+                Path::new("src/lib.rs")
+            )
+            .is_err()
+        );
         assert!(tracked_files_with_git(directory.path(), "missing-git-for-test").is_err());
         // Outside a repository, `git log` fails, and so does following an excluded file's history.
         let excluded = BTreeSet::from(["src/lib.rs".to_owned()]);
-        assert!(origin_lineage(directory.path(), &excluded, "git").is_err());
-        assert!(origin_lineage(directory.path(), &excluded, "missing-git-for-test").is_err());
+        assert!(origin_lineage(directory.path(), &History::commits(), &excluded, "git").is_err());
+        assert!(
+            origin_lineage(
+                directory.path(),
+                &History::commits(),
+                &excluded,
+                "missing-git-for-test"
+            )
+            .is_err()
+        );
         let lineage = Lineage::from([("0".repeat(40), Vec::new())]);
         assert!(lineage_only_revisions(directory.path(), &lineage, "git").is_err());
         assert!(
@@ -613,6 +975,7 @@ mod tests {
         assert!(
             repository(
                 directory.path(),
+                &History::commits(),
                 &Contributors::default(),
                 &BTreeSet::from(["src/lib.rs".to_owned()])
             )
@@ -621,6 +984,7 @@ mod tests {
         assert!(
             collect_with_git(
                 directory.path(),
+                None,
                 None,
                 None,
                 &HashSet::new(),
@@ -642,6 +1006,7 @@ mod tests {
         assert!(
             super::repository(
                 repository.root(),
+                &History::commits(),
                 &Contributors::default(),
                 &BTreeSet::new()
             )
@@ -650,29 +1015,268 @@ mod tests {
     }
 
     #[test]
-    fn ignores_malformed_history_records_and_invalid_years() {
+    fn reads_commits_with_their_utc_years_and_co_authors_and_credits_people_only() {
         let output = concat!(
             "short record\n",
-            "missing-date\0Alice\n",
-            "empty-author\0\02020-01-01T00:00:00+00:00\n",
-            "bad-year\0Bob\0year-01-01T00:00:00+00:00\n",
-            "ignored-revision\0Carol\02020-01-01T00:00:00+00:00\n",
-            "bot-revision\0builder[bot]\02021-01-01T00:00:00+00:00\n",
-            "accepted-revision\0Dana\02022-01-01T00:00:00+00:00\n",
+            "missing-email\0Alice\n",
+            "missing-date\0Alice\0alice@example.com\n",
+            "bad-date\0Bob\0bob@example.com\0soon\n",
+            "out-of-range\0Bob\0bob@example.com\0-99999999999\n",
+            "empty-author\0\0\01577836800\n",
+            "bot-revision\0builder[bot]\0builder@example.com\01609459200\0Carol <carol@example.com>\n",
+            "agent-revision\0Claude\0noreply@anthropic.com\01609459200\0Frank <frank@example.com>\x01Claude <noreply@anthropic.com>\n",
+            "accepted-revision\0Dana\0dana@example.com\01640995200\0Erin\x01 \x01helper[bot] <bot@example.com>\x01<only@example.com>\x01Erin \n",
         );
-        let ignored = HashSet::from(["ignored".to_owned()]);
+        let commits = commits(output);
+        assert_eq!(
+            commits,
+            [
+                Commit {
+                    revision: "empty-author",
+                    author: "",
+                    email: "",
+                    year: 2020,
+                    co_authors: Vec::new(),
+                },
+                Commit {
+                    revision: "bot-revision",
+                    author: "builder[bot]",
+                    email: "builder@example.com",
+                    year: 2021,
+                    co_authors: vec!["Carol <carol@example.com>"],
+                },
+                Commit {
+                    revision: "agent-revision",
+                    author: "Claude",
+                    email: "noreply@anthropic.com",
+                    year: 2021,
+                    co_authors: vec![
+                        "Frank <frank@example.com>",
+                        "Claude <noreply@anthropic.com>"
+                    ],
+                },
+                Commit {
+                    revision: "accepted-revision",
+                    author: "Dana",
+                    email: "dana@example.com",
+                    year: 2022,
+                    co_authors: vec![
+                        "Erin",
+                        "helper[bot] <bot@example.com>",
+                        "<only@example.com>",
+                        "Erin"
+                    ],
+                },
+            ]
+        );
 
-        let copyrights =
-            parse_git_log(output.as_bytes(), &ignored, &HashSet::new()).into_copyrights();
+        // A bot's or an agent's co-author is a person, and a name without an email is kept as it is; bots, agents, by their emails, empty names, and an email alone are not.
+        let repository = GitRepository::new();
+        assert_eq!(
+            credited(repository.root(), &commits, "git").unwrap(),
+            [
+                ("Carol".to_owned(), 2021),
+                ("Frank".to_owned(), 2021),
+                ("Dana".to_owned(), 2022),
+                ("Erin".to_owned(), 2022),
+                ("Erin".to_owned(), 2022),
+            ]
+        );
+        // The mailmap is only consulted for contacts.
+        assert!(credited(repository.root(), &commits, "missing-git-for-test").is_err());
+        assert!(credited(repository.root(), &commits[..1], "missing-git-for-test").is_ok());
+    }
 
-        assert_eq!(copyrights.len(), 1);
-        assert_eq!(copyrights[0].statement(), "Copyright, 2022, by Dana.");
+    #[test]
+    fn takes_years_in_utc() {
+        for (seconds, year) in [
+            (0, Some(1970)),
+            (-1, Some(1969)),
+            // 2024-02-29T12:00:00Z, a leap day, which ends a year counted from March.
+            (1_709_208_000, Some(2024)),
+            // 2025-12-31T23:59:59Z and the next second.
+            (1_767_225_599, Some(2025)),
+            (1_767_225_600, Some(2026)),
+            (-62_167_219_200, Some(0)),
+            (-62_167_219_201, None),
+            (i64::MAX / 2, None),
+        ] {
+            assert_eq!(utc_year(seconds), year, "{seconds}");
+        }
+
+        let repository = GitRepository::new();
+        repository.write("src/lib.rs", "pub fn first() {}\n");
+        // 2027-01-01 in New Zealand, and 2026-12-31 in UTC.
+        commit(
+            &repository,
+            "Samuel",
+            "samuel@example.com",
+            "2027-01-01T10:00:00+13:00",
+        );
+        repository.write("src/lib.rs", "pub fn second() {}\n");
+        // 2026-12-31 in Arizona, and 2027-01-01 in UTC.
+        commit(
+            &repository,
+            "Elijah",
+            "elijah@example.com",
+            "2026-12-31T20:00:00-07:00",
+        );
+        assert_eq!(
+            statements_of(
+                history(
+                    repository.root(),
+                    &History::commits(),
+                    Path::new("src/lib.rs")
+                )
+                .unwrap()
+            ),
+            ["Copyright, 2026, by Samuel.", "Copyright, 2027, by Elijah."]
+        );
+    }
+
+    #[test]
+    fn credits_co_authors_through_the_mailmap_for_the_files_their_commits_change() {
+        let repository = GitRepository::new();
+        repository.write(
+            ".mailmap",
+            "Bob <bob@example.com> <bob-old@example.com>\nAgent[bot] <agent@example.com>\n",
+        );
+        repository.write("src/a.rs", "pub fn a() {}\n");
+        repository.write("src/b.rs", "pub fn b() {}\n");
+        commit(
+            &repository,
+            "Alice",
+            "alice@example.com",
+            "2020-01-02T03:04:05+00:00",
+        );
+        repository.write("src/a.rs", "pub fn changed() {}\n");
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2021-01-02T03:04:05+00:00",
+            "Change a.\n\nCo-authored-by: Bob Old <bob-old@example.com>\nco-authored-by: Carol\n  Smith <carol@example.com>\nCo-authored-by: Agent Model 1 <agent@example.com>\nCo-authored-by: dependabot[bot] <bot@example.com>\nSigned-off-by: Dana <dana@example.com>",
+        );
+        repository.write("src/b.rs", "pub fn ignored() {}\n");
+        let ignored = repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2022-01-02T03:04:05+00:00",
+            "Reformat.\n\nCo-authored-by: Erin <erin@example.com>",
+        );
+        repository.write(".git-blame-ignore-revs", format!("{ignored}\n"));
+        commit(
+            &repository,
+            "Alice",
+            "alice@example.com",
+            "2022-01-02T03:04:05+00:00",
+        );
+
+        let file = |path: &str| {
+            statements_of(history(repository.root(), &History::commits(), Path::new(path)).unwrap())
+        };
+        assert_eq!(
+            file("src/a.rs"),
+            [
+                "Copyright, 2020-2021, by Alice.",
+                "Copyright, 2021, by Bob.",
+                "Copyright, 2021, by Carol Smith."
+            ]
+        );
+        assert_eq!(file("src/b.rs"), ["Copyright, 2020, by Alice."]);
+        assert_eq!(
+            statements_of(
+                super::repository(
+                    repository.root(),
+                    &History::commits(),
+                    &Contributors::default(),
+                    &BTreeSet::new()
+                )
+                .unwrap()
+            ),
+            [
+                "Copyright, 2020-2022, by Alice.",
+                "Copyright, 2021, by Bob.",
+                "Copyright, 2021, by Carol Smith."
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_ai_agents_by_their_emails_after_the_mailmap() {
+        let repository = GitRepository::new();
+        repository.write("src/lib.rs", "pub fn first() {}\n");
+        commit(
+            &repository,
+            "Alice",
+            "alice@example.com",
+            "2020-01-02T03:04:05+00:00",
+        );
+        // An agent as a co-author, beside a person whose GitHub address is a `users.noreply.github.com` one.
+        repository.write("src/lib.rs", "pub fn second() {}\n");
+        repository.commit(
+            "Alice",
+            "alice@example.com",
+            "2021-01-02T03:04:05+00:00",
+            "Change.\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Aider <aider@aider.chat >\nCo-authored-by: Bob <12345+bob@users.noreply.github.com>\nCo-authored-by: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>",
+        );
+        // An agent as the author, whose co-author is a person.
+        repository.write("src/lib.rs", "pub fn third() {}\n");
+        repository.commit(
+            "Cursor Agent",
+            "cursoragent@cursor.com",
+            "2022-01-02T03:04:05+00:00",
+            "Change.\n\nCo-authored-by: Carol <carol@example.com>",
+        );
+        // A person named as an agent is, with their own email, a person.
+        repository.write("src/lib.rs", "pub fn fourth() {}\n");
+        repository.commit(
+            "Claude",
+            "claude@example.com",
+            "2023-01-02T03:04:05+00:00",
+            "Change.\n\nCo-authored-by: Codex <codex@example.com>",
+        );
+        let file = || {
+            statements_of(
+                history(
+                    repository.root(),
+                    &History::commits(),
+                    Path::new("src/lib.rs"),
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(
+            file(),
+            [
+                "Copyright, 2020-2021, by Alice.",
+                "Copyright, 2021, by Bob.",
+                "Copyright, 2022, by Carol.",
+                "Copyright, 2023, by Claude.",
+                "Copyright, 2023, by Codex."
+            ]
+        );
+
+        // The emails are matched after the mailmap: a repository that maps an agent's to another address credits it, and one that maps a person's to an agent's does not.
+        repository.write(
+            ".mailmap",
+            "Claude Agent <claude-agent@example.com> <noreply@anthropic.com>\nCodex <noreply@openai.com> <codex@example.com>\n",
+        );
+        assert_eq!(
+            file(),
+            [
+                "Copyright, 2020-2021, by Alice.",
+                "Copyright, 2021, by Bob.",
+                "Copyright, 2021, by Claude Agent.",
+                "Copyright, 2022, by Carol.",
+                "Copyright, 2023, by Claude."
+            ]
+        );
     }
 
     #[test]
     fn merges_recorded_contributions_with_a_files_history() {
         let file = |root: &Path, path: &Path, contributors: &Contributors| {
-            let mut copyrights = history(root, path).unwrap();
+            let mut copyrights = history(root, &History::commits(), path).unwrap();
             copyrights.extend(contributors.file(path).map(Copyright::of));
             merge(&copyrights)
         };
@@ -730,7 +1334,13 @@ mod tests {
         );
         assert_eq!(
             statements(
-                super::repository(repository.root(), &contributors, &BTreeSet::new()).unwrap()
+                super::repository(
+                    repository.root(),
+                    &History::commits(),
+                    &contributors,
+                    &BTreeSet::new()
+                )
+                .unwrap()
             ),
             [
                 "Copyright, 2018, by Dana.",
@@ -806,12 +1416,27 @@ mod tests {
         let excluded = BTreeSet::from(["src/ported.rs".to_owned()]);
         // Alice's and Bob's commits changed a file that is not the origin's, but they are the origin's history.
         assert_eq!(
-            statements_of(super::repository(repository.root(), &contributors, &excluded).unwrap()),
+            statements_of(
+                super::repository(
+                    repository.root(),
+                    &History::commits(),
+                    &contributors,
+                    &excluded
+                )
+                .unwrap()
+            ),
             ["Copyright, 2021, by Carol."]
         );
         // The origin's files keep the authors of their history.
         assert_eq!(
-            statements_of(super::history(repository.root(), Path::new("src/ported.rs")).unwrap()),
+            statements_of(
+                super::history(
+                    repository.root(),
+                    &History::commits(),
+                    Path::new("src/ported.rs")
+                )
+                .unwrap()
+            ),
             ["Copyright, 2019, by Alice."]
         );
 
@@ -847,7 +1472,15 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(
-            statements_of(super::repository(repository.root(), &contributors, &excluded).unwrap()),
+            statements_of(
+                super::repository(
+                    repository.root(),
+                    &History::commits(),
+                    &contributors,
+                    &excluded
+                )
+                .unwrap()
+            ),
             [
                 "Copyright, 2021, by Carol.",
                 "Copyright, 2022, by Dave.",
@@ -857,7 +1490,15 @@ mod tests {
 
         // A history that another repository does not have fails there.
         let other = GitRepository::new();
-        assert!(super::repository(other.root(), &contributors, &BTreeSet::new()).is_err());
+        assert!(
+            super::repository(
+                other.root(),
+                &History::commits(),
+                &contributors,
+                &BTreeSet::new()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -905,7 +1546,15 @@ mod tests {
         };
         let excluded = BTreeSet::from(["src/ported[1].rs".to_owned()]);
         assert_eq!(
-            statements(super::repository(repository.root(), &contributors, &excluded).unwrap()),
+            statements(
+                super::repository(
+                    repository.root(),
+                    &History::commits(),
+                    &contributors,
+                    &excluded
+                )
+                .unwrap()
+            ),
             [
                 "Copyright, 2011, by Both.",
                 "Copyright, 2012, by Everywhere.",
@@ -916,7 +1565,13 @@ mod tests {
         // An origin's contributions never count, even where no file is excluded.
         assert_eq!(
             statements(
-                super::repository(repository.root(), &contributors, &BTreeSet::new()).unwrap()
+                super::repository(
+                    repository.root(),
+                    &History::commits(),
+                    &contributors,
+                    &BTreeSet::new()
+                )
+                .unwrap()
             ),
             [
                 "Copyright, 2011, by Both.",
@@ -976,7 +1631,13 @@ mod tests {
         let excluded = BTreeSet::from(["src/ported.rs".to_owned()]);
         assert_eq!(
             statements_of(
-                super::repository(repository.root(), &Contributors::default(), &excluded).unwrap()
+                super::repository(
+                    repository.root(),
+                    &History::commits(),
+                    &Contributors::default(),
+                    &excluded
+                )
+                .unwrap()
             ),
             [
                 "Copyright, 2021, by Mit.",
@@ -1022,11 +1683,18 @@ mod tests {
         );
 
         let excluded = BTreeSet::from(["src/ported.rs".to_owned()]);
-        let lineage = origin_lineage(repository.root(), &excluded, "git").unwrap();
+        let lineage =
+            origin_lineage(repository.root(), &History::commits(), &excluded, "git").unwrap();
         assert_eq!(lineage.len(), 2, "{lineage:?}");
         assert_eq!(
             statements_of(
-                super::repository(repository.root(), &Contributors::default(), &excluded).unwrap()
+                super::repository(
+                    repository.root(),
+                    &History::commits(),
+                    &Contributors::default(),
+                    &excluded
+                )
+                .unwrap()
             ),
             [
                 "Copyright, 2019, by MitAuthor.",
@@ -1081,6 +1749,371 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Merge `branch` into the current branch with a merge commit by `author` at `date`.
+    fn merge_branch(repository: &GitRepository, branch: &str, author: &str, date: &str) {
+        let name = format!("user.name={author}");
+        let email = format!("user.email={}@example.com", author.to_lowercase());
+        assert_success(
+            &std::process::Command::new("git")
+                .current_dir(repository.root())
+                .args(["-c", &name, "-c", &email, "-c", "commit.gpgsign=false"])
+                .args(["merge", "--quiet", "--no-ff", "--no-edit", branch])
+                .env("GIT_AUTHOR_DATE", date)
+                .env("GIT_COMMITTER_DATE", date)
+                .output()
+                .unwrap(),
+        );
+    }
+
+    /// 2030-01-01T00:00:00Z.
+    const NOW: i64 = 1_893_456_000;
+
+    /// A text long enough for Git to find it renamed after a small change.
+    fn text(name: &str) -> String {
+        (1..=40).map(|line| format!("// {name} {line}\n")).collect()
+    }
+
+    #[test]
+    fn a_squash_history_is_the_one_a_squash_merge_gives() {
+        let repository = GitRepository::new();
+        repository.write("src/a.rs", text("a"));
+        repository.write("src/b.rs", text("b"));
+        repository.write("src/c.rs", text("c"));
+        repository.write("src/e.rs", text("e"));
+        commit(
+            &repository,
+            "Alice",
+            "alice@example.com",
+            "2020-01-02T03:04:05+00:00",
+        );
+        assert_success(&repository.git(&["branch", "target"]));
+        assert_success(&repository.git(&["checkout", "--quiet", "-b", "feature"]));
+        repository.write("src/a.rs", format!("{}// changed\n", text("a")));
+        repository.commit(
+            "Bob",
+            "bob@example.com",
+            "2021-01-02T03:04:05+00:00",
+            "Change a.\n\nCo-authored-by: Dana <dana@example.com>",
+        );
+        assert_success(&repository.git(&["mv", "src/c.rs", "src/d.rs"]));
+        // A change that a later commit undoes is not part of the squash commit.
+        repository.write("src/e.rs", "pub fn changed() {}\n");
+        commit(
+            &repository,
+            "Carol",
+            "carol@example.com",
+            "2022-01-02T03:04:05+00:00",
+        );
+        repository.write("src/e.rs", text("e"));
+        commit(
+            &repository,
+            "Carol",
+            "carol@example.com",
+            "2022-02-02T03:04:05+00:00",
+        );
+        // The target branch moves on, and the pull request merges it in: the merge base is then its tip, and its change to `b.rs` is not the pull request's.
+        assert_success(&repository.git(&["checkout", "--quiet", "target"]));
+        repository.write("src/b.rs", format!("{}// changed\n", text("b")));
+        commit(
+            &repository,
+            "Erin",
+            "erin@example.com",
+            "2023-01-02T03:04:05+00:00",
+        );
+        assert_success(&repository.git(&["checkout", "--quiet", "feature"]));
+        merge_branch(&repository, "target", "Bob", "2024-01-02T03:04:05+00:00");
+
+        let squash = History::squash_with_git(repository.root(), "target", NOW, "git").unwrap();
+        let state = |history: &History| {
+            let mut files: Vec<_> = ["src/a.rs", "src/b.rs", "src/d.rs", "src/e.rs"]
+                .into_iter()
+                .map(|path| {
+                    statements_of(
+                        super::history(repository.root(), history, Path::new(path)).unwrap(),
+                    )
+                })
+                .collect();
+            files.push(statements_of(
+                super::repository(
+                    repository.root(),
+                    history,
+                    &Contributors::default(),
+                    &BTreeSet::new(),
+                )
+                .unwrap(),
+            ));
+            files
+        };
+        let squashed = state(&squash);
+        let everyone = [
+            "Copyright, 2020, by Alice.",
+            "Copyright, 2030, by Bob.",
+            "Copyright, 2030, by Carol.",
+            "Copyright, 2030, by Dana.",
+        ];
+        assert_eq!(
+            squashed,
+            [
+                everyone.to_vec(),
+                vec!["Copyright, 2020, by Alice.", "Copyright, 2023, by Erin."],
+                everyone.to_vec(),
+                vec!["Copyright, 2020, by Alice."],
+                vec![
+                    "Copyright, 2020, by Alice.",
+                    "Copyright, 2023, by Erin.",
+                    "Copyright, 2030, by Bob.",
+                    "Copyright, 2030, by Carol.",
+                    "Copyright, 2030, by Dana.",
+                ],
+            ]
+        );
+
+        // Squash-merge it, as GitHub does: by one of its authors, crediting the others as co-authors.
+        assert_success(&repository.git(&["checkout", "--quiet", "target"]));
+        assert_success(&repository.git(&["merge", "--quiet", "--squash", "feature"]));
+        repository.commit(
+            "Carol",
+            "carol@example.com",
+            "2030-01-01T00:00:00+00:00",
+            "Squash.\n\nCo-authored-by: Bob <bob@example.com>\nCo-authored-by: Dana <dana@example.com>",
+        );
+        assert_eq!(state(&History::commits()), squashed);
+    }
+
+    #[test]
+    fn a_squash_history_follows_origin_files_by_their_names_at_the_merge_base() {
+        let repository = GitRepository::new();
+        repository.write("src/lib.rs", "pub fn lib() {}\n");
+        commit(
+            &repository,
+            "Alice",
+            "alice@example.com",
+            "2020-01-02T03:04:05+00:00",
+        );
+        repository.write("src/ported.rs", text("ported"));
+        repository.write("src/old.rs", text("old"));
+        commit(
+            &repository,
+            "Porter",
+            "porter@example.com",
+            "2021-01-02T03:04:05+00:00",
+        );
+        assert_success(&repository.git(&["branch", "target"]));
+        assert_success(&repository.git(&["checkout", "--quiet", "-b", "feature"]));
+        assert_success(&repository.git(&["mv", "src/old.rs", "src/new.rs"]));
+        repository.write("src/added.rs", text("added"));
+        commit(
+            &repository,
+            "Bob",
+            "bob@example.com",
+            "2022-01-02T03:04:05+00:00",
+        );
+
+        let excluded =
+            BTreeSet::from(["src/ported.rs", "src/new.rs", "src/added.rs"].map(str::to_owned));
+        let mut squash = History::squash_with_git(repository.root(), "target", NOW, "git").unwrap();
+        let license = |history: &History| {
+            statements_of(
+                super::repository(
+                    repository.root(),
+                    history,
+                    &Contributors::default(),
+                    &excluded,
+                )
+                .unwrap(),
+            )
+        };
+        // Porter's commit changed only origin files, by their names at the merge base, and the squash commit changes only origin files.
+        assert_eq!(license(&squash), ["Copyright, 2020, by Alice."]);
+        assert_eq!(
+            statements_of(history(repository.root(), &squash, Path::new("src/new.rs")).unwrap()),
+            ["Copyright, 2021, by Porter.", "Copyright, 2030, by Bob."]
+        );
+        assert_eq!(
+            statements_of(history(repository.root(), &squash, Path::new("src/ported.rs")).unwrap()),
+            ["Copyright, 2021, by Porter."]
+        );
+        // The squash commit changes a file that is not an origin's, such as one the update writes, so it counts.
+        assert!(!squash.touch(["src/new.rs"]));
+        assert!(squash.touch(["src/new.rs", "license.md"]));
+        assert_eq!(
+            license(&squash),
+            ["Copyright, 2020, by Alice.", "Copyright, 2030, by Bob."]
+        );
+
+        let mut commits = History::commits();
+        assert!(!commits.touch(["license.md"]));
+        assert!(!commits.is_squash());
+        assert!(squash.is_squash());
+        // HEAD's own history counts Bob's commit, which changed only origin files, by their names then, when it was made.
+        assert_eq!(license(&commits), ["Copyright, 2020, by Alice."]);
+    }
+
+    #[test]
+    fn a_squash_history_needs_the_branch_and_a_merge_base() {
+        let repository = GitRepository::new();
+        repository.write("src/lib.rs", "pub fn lib() {}\n");
+        commit(
+            &repository,
+            "Alice",
+            "alice@example.com",
+            "2020-01-02T03:04:05+00:00",
+        );
+        let error = History::squash_with_git(repository.root(), "origin/main", NOW, "git")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "the license check of a squash merge onto `origin/main` needs that branch, but it names no commit here; fetch it, or check out with `fetch-depth: 0` in GitHub Actions, which fetches every branch"
+        );
+        assert!(
+            History::squash_with_git(repository.root(), "--all", NOW, "git")
+                .unwrap_err()
+                .to_string()
+                .contains("names no commit")
+        );
+
+        // An unrelated history has no merge base.
+        assert_success(&repository.git(&["branch", "--move", "trunk"]));
+        assert_success(&repository.git(&["checkout", "--quiet", "--orphan", "other"]));
+        commit(
+            &repository,
+            "Bob",
+            "bob@example.com",
+            "2021-01-02T03:04:05+00:00",
+        );
+        assert_success(&repository.git(&["checkout", "--quiet", "trunk"]));
+        assert!(
+            History::squash_with_git(repository.root(), "other", NOW, "git")
+                .unwrap_err()
+                .to_string()
+                .starts_with("git merge-base failed")
+        );
+
+        // The squash of nothing changes nothing, and counts no one.
+        let squash = History::squash_with_git(repository.root(), "HEAD", NOW, "git").unwrap();
+        assert_eq!(
+            statements_of(
+                super::repository(
+                    repository.root(),
+                    &squash,
+                    &Contributors::default(),
+                    &BTreeSet::new()
+                )
+                .unwrap()
+            ),
+            ["Copyright, 2020, by Alice."]
+        );
+        assert!(
+            history_with_git(
+                repository.root(),
+                &squash,
+                Path::new("src/lib.rs"),
+                "missing-git-for-test"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_squash_history_refuses_to_replace_imported_history() {
+        let repository = GitRepository::new();
+        repository.write("src/lib.rs", "pub fn lib() {}\n");
+        let base = commit(
+            &repository,
+            "Alice",
+            "alice@example.com",
+            "2020-01-02T03:04:05+00:00",
+        );
+        assert_success(&repository.git(&["branch", "target"]));
+        repository.write("src/ported.rs", "pub fn ported() {}\n");
+        let imported = commit(
+            &repository,
+            "Upstream",
+            "upstream@example.com",
+            "2021-01-02T03:04:05+00:00",
+        );
+        let squash = History::squash_with_git(repository.root(), "target", NOW, "git").unwrap();
+        let error = squash
+            .check_history_end(repository.root(), Some(&imported))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "this branch brings in the Git history that `.contributors.toml` gives as an origin's `history`, {imported}, which a squash merge would leave out of the branch it merges onto; merge it with a merge commit, and check it with `license:check --keep-commits`"
+            )
+        );
+        // History that the merge base has already, or none, is the branch's, whatever the squash commit does.
+        assert!(
+            squash
+                .check_history_end(repository.root(), Some(&base))
+                .is_ok()
+        );
+        assert!(squash.check_history_end(repository.root(), None).is_ok());
+        assert!(
+            History::commits()
+                .check_history_end(repository.root(), Some(&imported))
+                .is_ok()
+        );
+        assert!(
+            squash
+                .check_history_end_with_git(repository.root(), Some(&base), "missing-git-for-test")
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_squash_history_reports_failing_git_commands() {
+        let repository = GitRepository::new();
+        repository.write("src/lib.rs", "pub fn lib() {}\n");
+        commit(
+            &repository,
+            "Alice",
+            "alice@example.com",
+            "2020-01-02T03:04:05+00:00",
+        );
+        assert_success(&repository.git(&["branch", "target"]));
+        repository.write("src/lib.rs", "pub fn changed() {}\n");
+        repository.commit(
+            "Bob",
+            "bob@example.com",
+            "2021-01-02T03:04:05+00:00",
+            "Change.\n\nCo-authored-by: Carol <carol@example.com>",
+        );
+        let directory = tempfile::tempdir().unwrap();
+        assert!(git_output(repository.root(), "missing-git-for-test", &["status"]).is_err());
+        for command in ["merge-base", "log", "check-mailmap", "diff"] {
+            let git = directory.path().join(format!("git-failing-{command}"));
+            crate::test_support::write_script(
+                &git,
+                &format!(
+                    "#!/bin/sh\nif [ \"$1\" = {command} ]; then echo injected >&2; exit 1; fi\nexec git \"$@\"\n"
+                ),
+            );
+            let error =
+                History::squash_with_git(repository.root(), "target", NOW, git.to_str().unwrap())
+                    .unwrap_err()
+                    .to_string();
+            assert!(error.contains(&format!("git {command} failed")), "{error}");
+        }
+        // Co-authors are mapped for a file's history too.
+        let git = directory.path().join("git-failing-check-mailmap");
+        let error = collect_with_git(
+            repository.root(),
+            Some(Path::new("src/lib.rs")),
+            None,
+            None,
+            &HashSet::new(),
+            git.to_str().unwrap(),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("git check-mailmap failed"), "{error}");
     }
 
     #[test]

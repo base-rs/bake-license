@@ -91,7 +91,10 @@ fn registered_check_task_reports_files_until_updated() {
     let root = directory.path();
 
     let mut context = Registry::discover().unwrap().context(root);
-    let error = context.call("license:check", &[]).unwrap_err().to_string();
+    let error = context
+        .call("license:check", &["--keep-commits"])
+        .unwrap_err()
+        .to_string();
     assert!(
         error.starts_with(
             "license:check: 4 file(s) need license updates: license.md, readme.md, src/lib.rs, tests/ui/fails.rs; run `cargo bake license:update`"
