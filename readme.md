@@ -90,6 +90,18 @@ Prepare a release with `cargo bake cargo:release:patch` (or `minor`, `major`, or
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.4.0
+
+**Breaking changes**
+
+- headers and `license.md` now credit the co-authors that `Co-authored-by` trailers name, and take years in UTC, so `license:check` can fail on a default branch after upgrading until `license:update` runs. Authors and co-authors whose emails are AI coding agents' are skipped, so a header that credits one loses it at the next update; a repository that wants to credit one maps its email to another in `.mailmap`. ([#65](https://github.com/base-rs/bake-license/pull/65))
+- `license:check` in a GitHub Actions run for a pull request checks it as the squash merge onto its base branch, which the checkout must have, as `fetch-depth: 0` gives it. Write the headers it expects with `cargo bake license:update --squash-onto origin/main`. A repository that merges pull requests with merge commits or by rebasing passes `--keep-commits`, as does a pull request that imports an origin's Git history, which the check refuses to squash. ([#65](https://github.com/base-rs/bake-license/pull/65))
+- the task functions `refresh` and `verify` take the new options as parameters; a Rust caller passes `None`, and `None, false`. ([#65](https://github.com/base-rs/bake-license/pull/65))
+
+**Changes**
+
+- Credit co-authors, take years in UTC, and check a pull request as the squash merge that merging it makes. ([#65](https://github.com/base-rs/bake-license/pull/65))
+
 ### v0.3.1
 
 - Add the zlib License, and leave the commits of an origin's imported Git history out of `license.md`. ([#63](https://github.com/base-rs/bake-license/pull/63))
@@ -116,10 +128,6 @@ See [releases.md](releases.md) for the full release history.
 - Run tasks with bake::main(), which reports errors through base-console. ([#55](https://github.com/base-rs/bake-license/pull/55))
 - Accept any `bake` from 0.20, without an upper bound. ([#54](https://github.com/base-rs/bake-license/pull/54))
 - Test that a temporary license file that cannot be persisted is reported. ([#53](https://github.com/base-rs/bake-license/pull/53))
-
-### v0.2.11
-
-- Require `bake` 0.20 or later, instead of any 0.x version, so that Cargo resolves this crate to the same `bake` as a task package that requires `bake` 0.20.2. In a workspace whose `rust-version` is below the 1.88 that `bake` 0.20.2 declares, Cargo resolved the old requirement to `bake` 0.19.2, which declares none, and the task package failed to compile against two `bake` versions.
 
 <!-- bake-readme:releases:end -->
 
