@@ -253,11 +253,9 @@ fn entry(table: &Table) -> std::result::Result<Entry, String> {
         }
     }
     let year = match table.get("time").and_then(Item::as_value) {
-        Some(Value::Datetime(time)) => time
-            .value()
-            .date
-            .map(|date| date.year)
-            .ok_or_else(|| "`time` must include a date".to_owned())?,
+        Some(Value::Datetime(time)) => {
+            utc_year(time.value()).ok_or_else(|| "`time` must include a date".to_owned())?
+        }
         Some(_) => return Err("`time` must be a TOML date or date-time".to_owned()),
         None => return Err("missing `time`".to_owned()),
     };
@@ -409,7 +407,53 @@ fn optional_string(item: Option<&Item>, key: &str) -> std::result::Result<Option
     }
 }
 
-// Map each entry's author through the repository's mailmap with `git check-mailmap`, which applies Git's own rules, as `%aN` does for commits. Entries without an email keep their name.
+/// The year of a TOML date or date-time in UTC, as commits are dated: one with an offset is moved to UTC, which can change its year on the first or last day of one, and a local date or date-time is taken as written. `None` for a time without a date.
+fn utc_year(time: &toml_edit::Datetime) -> Option<u16> {
+    let date = time.date?;
+    let (Some(clock), Some(toml_edit::Offset::Custom { minutes: offset })) =
+        (time.time, time.offset)
+    else {
+        return Some(date.year);
+    };
+    let minute = i32::from(clock.hour) * 60 + i32::from(clock.minute) - i32::from(offset);
+    Some(match (date.month, date.day) {
+        (1, 1) if minute < 0 => date.year.saturating_sub(1),
+        (12, 31) if minute >= 24 * 60 => date.year.saturating_add(1),
+        _ => date.year,
+    })
+}
+
+/// The name the repository's mailmap gives each of the `contacts`, written `Name <email>`, from `git check-mailmap`, which applies Git's own rules, as `%aN` does for commit authors.
+pub(crate) fn mailmap(
+    root: &Path,
+    executable: &str,
+    contacts: &BTreeSet<String>,
+) -> Result<BTreeMap<String, String>> {
+    let mut mapped = BTreeMap::new();
+    if contacts.is_empty() {
+        return Ok(mapped);
+    }
+    let input: String = contacts
+        .iter()
+        .map(|contact| format!("{contact}\n"))
+        .collect();
+    let output = run_git(root, executable, &["check-mailmap", "--stdin"], &input)?;
+    let lines: Vec<&str> = output.lines().collect();
+    if lines.len() != contacts.len() {
+        return Err(Error::new(format!(
+            "git check-mailmap returned {} line(s) for {} contact(s)",
+            lines.len(),
+            contacts.len()
+        )));
+    }
+    for (contact, line) in contacts.iter().zip(lines) {
+        let name = line.rsplit_once(" <").map_or(line, |(name, _)| name);
+        mapped.insert(contact.clone(), name.to_owned());
+    }
+    Ok(mapped)
+}
+
+// Map each entry's author through the repository's mailmap. Entries without an email keep their name.
 fn mailmap_names(root: &Path, executable: &str, entries: &[Entry]) -> Result<Vec<String>> {
     let contacts: BTreeSet<String> = entries
         .iter()
@@ -420,26 +464,7 @@ fn mailmap_names(root: &Path, executable: &str, entries: &[Entry]) -> Result<Vec
                 .map(|email| contact(&entry.name, email))
         })
         .collect();
-    let mut mapped = BTreeMap::new();
-    if !contacts.is_empty() {
-        let input: String = contacts
-            .iter()
-            .map(|contact| format!("{contact}\n"))
-            .collect();
-        let output = run_git(root, executable, &["check-mailmap", "--stdin"], &input)?;
-        let lines: Vec<&str> = output.lines().collect();
-        if lines.len() != contacts.len() {
-            return Err(Error::new(format!(
-                "git check-mailmap returned {} line(s) for {} contact(s)",
-                lines.len(),
-                contacts.len()
-            )));
-        }
-        for (contact, line) in contacts.iter().zip(lines) {
-            let name = line.rsplit_once(" <").map_or(line, |(name, _)| name);
-            mapped.insert(contact.clone(), name.to_owned());
-        }
-    }
+    let mapped = mailmap(root, executable, &contacts)?;
     Ok(entries
         .iter()
         .map(|entry| {
@@ -596,6 +621,30 @@ mod tests {
             Contributors::load(repository.root()).unwrap(),
             Contributors::default()
         );
+    }
+
+    #[test]
+    fn takes_a_contributions_year_in_utc() {
+        for (time, year) in [
+            // The first hours of a year east of UTC are the last of the year before.
+            ("2027-01-01T10:00:00+13:00", 2026),
+            ("2027-01-01T13:00:00+13:00", 2027),
+            // The last hours of a year west of UTC are the first of the next.
+            ("2026-12-31T20:00:00-07:00", 2027),
+            ("2026-12-31T16:59:00-07:00", 2026),
+            ("2026-06-30T23:00:00-07:00", 2026),
+            ("2027-01-01T00:30:00Z", 2027),
+            ("2027-01-01T00:30:00", 2027),
+            ("2027-01-01", 2027),
+            ("0000-01-01T00:00:00+01:00", 0),
+            ("9999-12-31T23:00:00-01:00", 10000),
+        ] {
+            let entries = parse(&format!(
+                "[[contribution]]\ntime = {time}\nauthor = {{ name = \"A\" }}\n"
+            ))
+            .unwrap();
+            assert_eq!(entries[0].year, year, "{time}");
+        }
     }
 
     #[test]

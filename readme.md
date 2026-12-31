@@ -22,7 +22,7 @@ Run the updater:
 cargo bake license:update
 ```
 
-The task updates `license.md`, the license file of each origin of files under another license, and tracked Rust source headers, honoring `.mailmap` and `.git-blame-ignore-revs`. It skips bot accounts ending in `[bot]`. Existing Rust documentation comments are retained. The header goes at the top of each file, after any byte order mark and shebang line and before inner attributes such as `#![doc = ...]` and `//!` documentation, where `rustfmt` leaves it unchanged. Commit new files before running the task if they should receive copyright headers. Every tracked Rust file receives a header, including test fixtures such as trybuild compile-fail cases under `tests/ui/`; regenerate their compiler-output snapshots, for trybuild with `TRYBUILD=overwrite cargo test`, after a header changes their line numbers.
+The task updates `license.md`, the license file of each origin of files under another license, and tracked Rust source headers, honoring `.mailmap` and `.git-blame-ignore-revs`. A commit counts for its author and for each co-author that its `Co-authored-by` trailers name, as GitHub writes them, `Name <email>`, mapped through `.mailmap` too, in the year of its author date in UTC, so that it counts the same wherever it was made. It skips bot accounts ending in `[bot]`; to leave out another automated co-author, such as a coding agent that a trailer credits, map its email to such a name in `.mailmap`, as `Claude[bot] <noreply@anthropic.com>` does. Existing Rust documentation comments are retained. The header goes at the top of each file, after any byte order mark and shebang line and before inner attributes such as `#![doc = ...]` and `//!` documentation, where `rustfmt` leaves it unchanged. Commit new files before running the task if they should receive copyright headers. Every tracked Rust file receives a header, including test fixtures such as trybuild compile-fail cases under `tests/ui/`; regenerate their compiler-output snapshots, for trybuild with `TRYBUILD=overwrite cargo test`, after a header changes their line numbers.
 
 Check that nothing needs updating, without writing any file:
 
@@ -32,7 +32,15 @@ cargo bake license:check
 
 The check fails when `license:update` would change `license.md`, an origin's license file, the README, or any Rust source header, naming each file and the command that fixes it, and when a package's `license` does not match its files' licenses. Run it in pull request CI, so a missing or stale header is fixed in the pull request that introduces it rather than by a later release. Copyright lines come from the Git history, so the check refuses a shallow clone; in GitHub Actions, check out the commits under review with `fetch-depth: 0`. The shared [Testing guide](https://github.com/base-rs/bake-test/blob/main/context/testing.md) gives the standard workflow job.
 
-A pull request is checked against its own commits. A squash merge records one author at the merge date, so a pull request with commits by several authors, one merged in a later year, or one that changes a file also changed on the base branch since it branched can leave headers on the base branch that the next update changes. The check on pushes to the base branch reports them; fix them with `license:update` before releasing.
+In a GitHub Actions run for a pull request, which sets `GITHUB_BASE_REF`, the check takes the pull request as the squash merge onto its base branch, `origin/$GITHUB_BASE_REF`, that merging it makes: its commits since the merge base with that branch, which `git log BASE..HEAD` lists, leaving out the base branch's commits even when they have been merged in, count as one commit, made now, by every one of their authors and co-authors, as GitHub credits them, that changes the files that differ between the merge base and the pull request, and those that `license:update` changes. The headers it passes with are then those that the base branch's history gives once the pull request is merged, so the merge queue's check of the squash commit passes too, as does the next update on the base branch. To write them, give the branch with `--squash-onto`:
+
+```sh
+cargo bake license:update --squash-onto origin/main
+```
+
+`license:check --squash-onto origin/main` checks them, anywhere. The check needs the base branch, which a checkout with `fetch-depth: 0` fetches, and fails, naming it, without it. A run for a merge group or a push checks the commits as they are, since the squash commit is one of them. A repository that merges pull requests with merge commits or by rebasing, which keep their commits, checks them as they are with `license:check --keep-commits`.
+
+A pull request checked in one year and merged in the next, or one that changes a file that the base branch has changed since the merge base, can still leave headers that the base branch's history does not give. The merge queue's check of the squash commit reports them; merge the base branch into the pull request, so that the merge base is its tip, and update the headers again.
 
 `license.md` is written as `base_markdown::normalize_markdown` writes it, so normalizing it afterwards, as the Base project release hook does, does not make the check fail.
 
@@ -47,7 +55,7 @@ time = 2021-02-12T12:19:44+01:00
 author = { name = "Wander Hillen", email = "wjw.hillen@gmail.com" }
 ```
 
-Each contribution counts like a commit by its author in that year. One naming a `path`, or several files as `paths = ["src/a.rs", "src/b.rs"]`, adds to each file's header; paths are relative to the repository root and must name tracked files, so update them when a file is renamed. One without a path adds only to `license.md`, which counts every contribution without an `origin`. `time` is a TOML date or date-time. Names and emails are trimmed and may not contain control characters. Authors with an `email` are mapped through `.mailmap`, and bot authors are skipped, as for commits. Malformed entries and untracked paths fail the update, naming the contribution. The format follows the Ruby `bake-modernize` task's `.contributors.yaml`.
+Each contribution counts like a commit by its author in that year, taken in UTC when `time` gives an offset. One naming a `path`, or several files as `paths = ["src/a.rs", "src/b.rs"]`, adds to each file's header; paths are relative to the repository root and must name tracked files, so update them when a file is renamed. One without a path adds only to `license.md`, which counts every contribution without an `origin`. `time` is a TOML date or date-time. Names and emails are trimmed and may not contain control characters. Authors with an `email` are mapped through `.mailmap`, and bot authors are skipped, as for commits. Malformed entries and untracked paths fail the update, naming the contribution. The format follows the Ruby `bake-modernize` task's `.contributors.yaml`.
 
 ### Files under another license
 
